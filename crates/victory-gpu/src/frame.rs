@@ -49,7 +49,7 @@ fn asked_interval() -> Option<Duration> {
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?;
         match spec.trim().parse::<u64>() {
-            Ok(us) if us >= 1_000 && us <= 100_000 => Some(Duration::from_micros(us)),
+            Ok(us) if (1_000..=100_000).contains(&us) => Some(Duration::from_micros(us)),
             _ => {
                 tracing::warn!(
                     value = spec,

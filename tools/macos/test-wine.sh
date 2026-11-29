@@ -41,4 +41,8 @@ cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
     --target-dir target/fixtures --target "$TARGET"
 VICTORY_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
 export VICTORY_HLE_PROBE
+# Tests must not inherit the game launchers' defaults: VICTORY_NULL_PAGE=1
+# (a launcher default since 28 Nov) and VICTORY_POINTER_PAGES change what the
+# memory tests expect, and memory::tests fail under them.
+unset VICTORY_NULL_PAGE VICTORY_POINTER_PAGES
 cargo test --target "$TARGET" "$@"

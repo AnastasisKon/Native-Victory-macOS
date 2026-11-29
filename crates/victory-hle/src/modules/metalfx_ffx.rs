@@ -24,7 +24,7 @@ use victory_gpu::object::Object;
 pub fn serving() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var("VICTORY_METALFX").is_ok_and(|v| v == "upscale") {
+        if !victory_gpu::native::metalfx_modes().upscale {
             return false;
         }
         if victory_gpu::native::metalfx_available() {
@@ -173,6 +173,22 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
              recorded and the title's own DLLs are not running"
         );
         return PARAMETER;
+    }
+    // The first dispatch says what it became: the sizes the title asked to scale between, and
+    // whether the frame carried the depth and motion vectors a temporal upscale needs. One line,
+    // since the answer cannot change for the life of the context.
+    if frames == 0 {
+        // `renderSize` and `upscaleSize` are two `u32`s each, not bit-cast floats.
+        let size = |at: usize| (dispatch.rest[at], dispatch.rest[at + 1]);
+        let (render_w, render_h) = size(4);
+        let (output_w, output_h) = size(6);
+        let temporal =
+            !resource(0).is_null() && !resource(2).is_null() && victory_gpu::native::metalfx_temporal();
+        tracing::info!(
+            "FidelityFX: the title's upscale is MetalFX's {scaler} scaler: {render_w}x{render_h} -> \
+             {output_w}x{output_h}",
+            scaler = if temporal { "temporal" } else { "spatial" }
+        );
     }
     // SAFETY: as above.
     unsafe { (*context).frames = frames + 1 };

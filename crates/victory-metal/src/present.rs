@@ -107,18 +107,7 @@ fn metalfx_spatial() -> bool {
     if TEST_METALFX.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_METALFX").as_deref() {
-        Ok("spatial") | Ok("1") => crate::metalfx::spatial(),
-        Ok(other) => {
-            tracing::warn!(
-                value = other,
-                "VICTORY_METALFX: expected `spatial` (the temporal scaler and the frame interpolator need the title's depth and motion vectors, which this backend does not have)"
-            );
-            false
-        }
-        Err(_) => false,
-    })
+    crate::metalfx::modes().spatial && crate::metalfx::spatial()
 }
 
 #[cfg(test)]

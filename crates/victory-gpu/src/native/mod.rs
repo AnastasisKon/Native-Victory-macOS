@@ -60,6 +60,20 @@ pub fn metalfx_available() -> bool {
     glue::metalfx_available()
 }
 
+/// Whether the system has MetalFX's temporal scaler: the one an upscale that carries depth and
+/// motion vectors becomes, so a caller can say which scaler it got.
+#[cfg(target_os = "macos")]
+pub fn metalfx_temporal() -> bool {
+    glue::metalfx_temporal()
+}
+
+/// What `VICTORY_METALFX` asks for, from the one place that reads it ([`victory_metal::metalfx`]),
+/// so the present pass and the title's own FidelityFX entry points cannot read one switch two ways.
+#[cfg(target_os = "macos")]
+pub fn metalfx_modes() -> victory_metal::metalfx::Modes {
+    victory_metal::metalfx::modes()
+}
+
 /// Records one MetalFX upscale on the title's list, from the title's own resources: `color` and
 /// `out`, and `depth` and `motion` when the frame has them (null, both of them, when it does not).
 /// False when any of them is not a texture the host has, or the list is not one of ours.

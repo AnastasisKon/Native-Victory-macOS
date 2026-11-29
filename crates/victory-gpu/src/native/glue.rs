@@ -1887,6 +1887,12 @@ pub(crate) fn metalfx_available() -> bool {
     victory_metal::metalfx::spatial()
 }
 
+/// Whether the system has MetalFX's temporal scaler, which is what an upscale carrying depth and
+/// motion vectors becomes (and the only one that can: the spatial scaler takes colour alone).
+pub(crate) fn metalfx_temporal() -> bool {
+    victory_metal::metalfx::temporal()
+}
+
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     with_list(this, |t, l| match pipe(t, l.pipeline, &TargetFormats::default()) {
         _ if skipped_dispatch(t, l, &format!("groups [{x}, {y}, {z}]")) => {}

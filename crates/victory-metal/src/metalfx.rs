@@ -46,6 +46,59 @@ fn class(name: &'static std::ffi::CStr) -> Option<&'static AnyClass> {
     load().then(|| AnyClass::get(name)).flatten()
 }
 
+/// What `VICTORY_METALFX` asks for: one variable, two modes, because they are one feature seen
+/// from two sides and a run must not be able to ask for one and be refused by the other.
+///
+/// * `spatial` — the present pass scales the title's plane with MetalFX's spatial upscaler instead
+///   of sampling it with its bilinear full-screen triangle;
+/// * `upscale` — the title's own FidelityFX upscale is served by MetalFX
+///   (`victory_hle::modules::metalfx_ffx`), so its DLLs do not run. Its output is already the
+///   frame the present pass takes, so these are alternatives for one frame, not a combination.
+///
+/// Comma-separated, `1` meaning `spatial` as before, and anything else is said once and ignored.
+pub fn modes() -> Modes {
+    static MODES: std::sync::OnceLock<Modes> = std::sync::OnceLock::new();
+    *MODES.get_or_init(|| {
+        let Ok(value) = std::env::var("VICTORY_METALFX") else {
+            return Modes::default();
+        };
+        parse_modes(&value)
+    })
+}
+
+/// [`modes`] without the cache, so what a value means can be tested without the environment.
+fn parse_modes(value: &str) -> Modes {
+    {
+        let mut modes = Modes::default();
+        for mode in value.split(',') {
+            match mode.trim() {
+                "spatial" | "1" => modes.spatial = true,
+                "upscale" => modes.upscale = true,
+                // `temporal` is the temporal scaler of the title's own dispatch, which `upscale`
+                // already covers; naming it alone is not a mode of the present pass.
+                "temporal" => modes.temporal = true,
+                "" => {}
+                other => tracing::warn!(
+                    value = other,
+                    "VICTORY_METALFX: expected `spatial` and/or `upscale` (comma-separated); this entry is ignored"
+                ),
+            }
+        }
+        modes
+    }
+}
+
+/// The modes of [`modes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    /// The present pass scales the title's plane up with MetalFX's spatial upscaler.
+    pub spatial: bool,
+    /// The title's own FidelityFX upscale is served by MetalFX.
+    pub upscale: bool,
+    /// The temporal scaler was named: `upscale` covers it, so it changes nothing on its own.
+    pub temporal: bool,
+}
+
 /// Whether the system has MetalFX's spatial upscaler.
 pub fn spatial() -> bool {
     class(c"MTLFXSpatialScalerDescriptor").is_some()
@@ -461,7 +514,33 @@ impl Interpolator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Interpolator, Spatial, Temporal, Upscale, interpolator, spatial, temporal};
+
+    /// One switch, two modes: the present pass's scaling and the title's own upscale are asked for
+    /// by the same variable, so a run that asks for one is never refused by the other's reader.
+    #[test]
+    fn the_metalfx_switch_names_the_modes_it_has() {
+        assert_eq!(parse_modes(""), Modes::default());
+        assert_eq!(parse_modes("spatial"), Modes { spatial: true, ..Modes::default() });
+        assert_eq!(parse_modes("1"), Modes { spatial: true, ..Modes::default() });
+        // `upscale` is the mode that was read as an error before both readers shared this parser.
+        assert_eq!(parse_modes("upscale"), Modes { upscale: true, ..Modes::default() });
+        assert_eq!(
+            parse_modes("spatial,upscale"),
+            Modes { spatial: true, upscale: true, ..Modes::default() }
+        );
+        // Spaces and empty entries cost nothing; `temporal` is `upscale`'s scaler named on its own.
+        assert_eq!(parse_modes(" spatial , "), Modes { spatial: true, ..Modes::default() });
+        assert_eq!(parse_modes("temporal"), Modes { temporal: true, ..Modes::default() });
+        // An entry that names nothing is ignored rather than taking the others with it.
+        assert_eq!(
+            parse_modes("bogus,upscale"),
+            Modes { upscale: true, ..Modes::default() }
+        );
+    }
+    use super::{
+        Interpolator, Modes, Spatial, Temporal, Upscale, interpolator, parse_modes, spatial,
+        temporal,
+    };
     use crate::metal::Metal;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{

@@ -4,6 +4,7 @@
 pub mod backend;
 #[cfg(test)]
 mod backend_tests;
+pub mod hold;
 pub mod resources;
 #[cfg(test)]
 mod resources_tests;

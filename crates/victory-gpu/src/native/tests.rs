@@ -2037,3 +2037,25 @@ fn descending_pool_page_vertex_index_and_blit_spans_render_and_follow_remaps() {
 
     drop((views, smp));
 }
+
+/// A direct dispatch or draw past the caps the GPU's gate holds indirect records to runs
+/// nothing (#522): the list records no command for it, and a small one still reaches the
+/// pipeline check it must (no pipeline is set here).
+#[test]
+fn direct_work_past_the_gate_caps_runs_nothing() {
+    let mut l = NativeList::<Metal>::default();
+    // Dispatches: more than 2^22 groups in all, and one garbage dimension.
+    l.dispatch(4097, 1024, 1).unwrap();
+    l.dispatch(1 << 24, 1, 1).unwrap();
+    assert!(l.cmds.is_empty(), "a dispatch past 2^22 groups is refused");
+    // Draws: more than 2^20 instances, and more than 2^26 vertices or indices in all; a mesh
+    // dispatch past 2^22 groups. The indexed one needs an index buffer to reach the guard.
+    l.set_index_buffer(0x1000, false);
+    l.draw_instanced(3, 1 << 21, 0, 0).unwrap();
+    l.draw_indexed_instanced(1 << 26, 64, 0, 0, 0).unwrap();
+    l.dispatch_mesh(1 << 23, 1, 1).unwrap();
+    assert!(l.cmds.is_empty(), "a draw or mesh dispatch past the caps is refused");
+    // Under the caps the work is recorded as before, and fails only for the missing pipeline.
+    l.dispatch(2, 2, 2).unwrap_err();
+    l.draw_instanced(3, 1, 0, 0).unwrap_err();
+}

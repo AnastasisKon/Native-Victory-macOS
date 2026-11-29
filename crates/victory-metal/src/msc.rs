@@ -429,6 +429,8 @@ impl Msc {
         Ok(threads)
     }
 
+    /// The converter itself, uncached: seconds on a title thread, so the
+    /// hold marks it and `Sleep` does not count it as the title's (#642).
     fn convert_uncached(
         &self,
         dxil: &[u8],
@@ -436,6 +438,7 @@ impl Msc {
         layout: Option<&RootLayout>,
         dual_source: bool,
     ) -> Result<(i32, Vec<u8>), ConvError> {
+        let _hold = victory_backend::hold::Hold::held();
         let h = self.h;
         self.compiled(dxil, entry, layout, dual_source, |out| {
             // SAFETY: the converter's documented C API; the binary is destroyed below.

@@ -909,6 +909,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-backend",
  "victory-formats",
  "victory-gpu",
  "victory-loader",

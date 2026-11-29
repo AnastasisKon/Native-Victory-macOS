@@ -26,8 +26,18 @@ extern "system" fn create_device(
     victory_gpu::on_failure(host_gpu_failed);
     let hr = device::create(adapter, parameters, iid, out);
     // SAFETY: `out` is the title's out pointer when non-null.
-    let made = if out.is_null() { std::ptr::null() } else { unsafe { *out } };
-    tracing::info!(hr = format_args!("{:#010x}", hr as u32), ?made, "D3D12XboxCreateDevice");
+    let made = if out.is_null() {
+        std::ptr::null()
+    } else {
+        // SAFETY: `out` is non-null, so it points at a writable iid slot the
+        // callee `device::create` has just filled.
+        unsafe { *out }
+    };
+    tracing::info!(
+        hr = format_args!("{:#010x}", hr as u32),
+        ?made,
+        "D3D12XboxCreateDevice"
+    );
     hr
 }
 

@@ -11,6 +11,9 @@
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
 //! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! The 128 models are the distributions of Microsoft's MIT-licensed
+//! silicon-rans sample (verified value by value, 2026-11-28); the provenance
+//! of the rest of the file is recorded in `docs/asset-policy.md`.
 
 use std::fmt;
 

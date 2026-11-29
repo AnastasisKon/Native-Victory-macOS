@@ -54,7 +54,12 @@ pub fn run<T: Send + 'static>(
     match finished {
         Some(result) => result.map(Some),
         None => {
-            // The window was closed.
+            // The window was closed: the same bounded stop as any other exit (#522), so the
+            // residency sets are given back and the kernel's teardown does not meet a GPU
+            // still holding them.
+            let (in_flight, left) =
+                victory_gpu::stop_gpu(std::time::Duration::from_secs(1), std::time::Duration::from_secs(3));
+            tracing::warn!(in_flight, left, "window closed; stopped the GPU's work");
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(0);

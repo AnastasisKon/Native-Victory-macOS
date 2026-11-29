@@ -34,6 +34,21 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+### The entropy models: Microsoft's silicon-rans (MIT), verified
+
+The 128 rANS entropy models that open the file are not undocumented
+constants. Each one is a distribution of Microsoft's MIT-licensed rANS
+hardware sample ([silicon-rans](https://github.com/microsoft/silicon-rans),
+`mdu_minirans.v`, `freq_table`: 9 alphabet classes of 16 skewed
+distributions, 16-bit frequencies tiling 65536). A value-by-value
+comparison of `bcpack-tables.bin` against `freq_table` (2026-11-28, #647)
+found all 128 of our models among those 144 rows, and none elsewhere. That
+portion of the file is therefore usable under the sample's MIT licence,
+which permits use, copying and sublicensing with the copyright notice
+preserved; the remainder — the index rank tables, the BC7 control words
+and the per-format dictionaries — stays under the exception above, part
+of the format and not ours.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

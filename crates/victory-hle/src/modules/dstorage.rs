@@ -54,6 +54,13 @@ const END_OF_FILE: HRESULT = 0x8924_0007_u32 as i32;
 const INVALID_DESTINATION_SIZE: HRESULT = 0x8924_000f_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// `E_DSTORAGE_QUEUE_CLOSED` (`dstorageerr.h`): the result a status entry carries when
+/// `Close()` ends the queue before its requests ran.
+const E_QUEUE_CLOSED: HRESULT = 0x8924_0010_u32 as i32;
+/// `DSTORAGE_QUEUE_OPTIONS::AutoSubmitDisabled`, bit 0 of the options at `QueueDesc + 0x18`:
+/// the queue never submits on its own, whatever its fill; the title's `Submit` is the only one
+/// (#645). Grand Theft Auto VI sets it.
+const AUTO_SUBMIT_DISABLED: u64 = 1;
 
 type Out = *mut *mut c_void;
 
@@ -270,14 +277,15 @@ extern "system" fn create_status_array(
 }
 
 /// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field Grand Theft Auto VI sets to 1.
+/// name), plus the queue's options (`DSTORAGE_QUEUE_OPTIONS`), whose bit 0
+/// is AutoSubmitDisabled — Grand Theft Auto VI sets it.
 #[repr(C)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
 }
 
 extern "system" fn create_queue(
@@ -294,12 +302,14 @@ extern "system" fn create_queue(
         return E_INVALIDARG;
     };
     let name = text(desc.name);
+    let auto_submit_disabled = desc.options & AUTO_SUBMIT_DISABLED != 0;
     tracing::info!(
         source = desc.source_type,
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
+        auto_submit_disabled,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -309,7 +319,8 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let mut lane = Lane::new(desc.priority, desc.capacity);
+    lane.auto_submit_disabled = auto_submit_disabled;
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
@@ -542,6 +553,9 @@ struct Lanes {
 struct Lane {
     class: usize,
     capacity: usize,
+    /// AutoSubmitDisabled: the queue never submits on its own, whatever its
+    /// fill; the title's Submit is the only one (#645).
+    auto_submit_disabled: bool,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
     /// Enqueued, not yet submitted.
@@ -850,6 +864,7 @@ impl Lane {
         Lane {
             class: priority.clamp(-1, 1).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
+            auto_submit_disabled: false,
             clock: 0,
             unsubmitted: Vec::new(),
             held: Vec::new(),
@@ -912,8 +927,10 @@ fn staging_bytes(request: &Request) -> u64 {
     }
 }
 
-/// Ends a queue: what was not started is dropped, and this waits for the
-/// reads already running (they write title memory).
+/// Ends a queue: what was not started is dropped, every status entry the
+/// queue still holds resolves to `E_QUEUE_CLOSED` (the vendor's
+/// `Close()` contract), and this waits for the reads already running (they
+/// write title memory).
 fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
@@ -923,6 +940,20 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let statuses = lane
+        .unsubmitted
+        .iter()
+        .chain(lane.held.iter().map(|(_, c)| c))
+        .filter_map(|c| match c {
+            Command::Status(status) => Some(status.entry()),
+            _ => None,
+        });
+    for entry in statuses {
+        entry.store(E_QUEUE_CLOSED, Ordering::Release);
+    }
+    for status in lane.statuses.values() {
+        status.entry().store(E_QUEUE_CLOSED, Ordering::Release);
+    }
     lane.unsubmitted.clear();
     lane.held.clear();
     lane.reads.clear();
@@ -1020,7 +1051,9 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
-/// submits on its own once half of it is enqueued, as the console does.
+/// submits on its own once half of it is enqueued, as the console does —
+/// unless the queue was made with AutoSubmitDisabled, whose Submit is the
+/// title's alone.
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
@@ -1057,7 +1090,7 @@ fn queue(this: QueueRef, command: Command) {
         return;
     };
     lane.unsubmitted.push(command);
-    if lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
+    if !lane.auto_submit_disabled && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         let capacity = lane.capacity;
         lanes.submit_as(id, false);
         scheduler.work.notify_all();
@@ -1152,7 +1185,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         e.0 += 1;
         e.1 += u64::from(request.source_size);
         if e.0 == 1 || e.0.is_power_of_two() {
-            tracing::info!(file = name, requests = e.0, bytes = e.1, "dstorage: reads of a file so far");
+            tracing::info!(
+                file = name,
+                requests = e.0,
+                bytes = e.1,
+                "dstorage: reads of a file so far"
+            );
         }
     }
     let bc = ((options & BCPACK) >> 1) as u8;
@@ -1564,19 +1602,24 @@ mod tests {
         array
     }
 
-    fn new_queue(source_type: u64) -> *mut c_void {
+    fn queue_with(source_type: u64, capacity: u16, options: u64) -> *mut c_void {
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
         let desc = QueueDesc {
             source_type,
-            capacity: 0x80,
+            capacity,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
         queue
+    }
+
+    /// A queue as Grand Theft Auto VI makes its: AutoSubmitDisabled.
+    fn new_queue(source_type: u64) -> *mut c_void {
+        queue_with(source_type, 0x80, AUTO_SUBMIT_DISABLED)
     }
 
     fn request(
@@ -1652,7 +1695,104 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+    }
+
+    /// AutoSubmitDisabled: a queue half full does not submit itself; the
+    /// title's Submit is the only one (#645).
+    #[test]
+    fn auto_submit_disabled_does_not_submit_past_half_capacity() {
+        let _turn = turn();
+        let queue = queue_with(1, 8, AUTO_SUBMIT_DISABLED);
+        let array = status_array(1);
+        let sources = [
+            [0x10u8; 32],
+            [0x20u8; 32],
+            [0x30u8; 32],
+            [0x40u8; 32],
+            [0x50u8; 32],
+        ];
+        let mut destinations = [[0xCDu8; 32]; 5];
+        for (source, destination) in sources.iter().zip(destinations.iter_mut()) {
+            enqueue(
+                queue,
+                &request(
+                    MEMORY_SOURCE,
+                    destination.as_mut_ptr().cast(),
+                    destination.len(),
+                    source.as_ptr().cast(),
+                    0,
+                    source.len(),
+                ),
+            );
+        }
+        enqueue_status(queue, array, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(result(array, 0), E_PENDING, "nothing ran: no auto-submit");
+        assert!(
+            destinations.iter().all(|d| d[0] == 0xCD),
+            "destinations untouched"
+        );
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        for (source, destination) in sources.iter().zip(&destinations) {
+            assert_eq!(source, destination);
+        }
+        void(queue, 0x40);
+    }
+
+    /// The option off: a queue half full still submits itself (#645 control).
+    #[test]
+    fn a_queue_without_the_option_still_submits_itself_at_half_capacity() {
+        let _turn = turn();
+        let queue = queue_with(1, 8, 0);
+        let array = status_array(1);
+        enqueue_status(queue, array, 0);
+        let source = [0x60u8; 32];
+        let mut destinations = [[0xCDu8; 32]; 4];
+        for destination in &mut destinations {
+            enqueue(
+                queue,
+                &request(
+                    MEMORY_SOURCE,
+                    destination.as_mut_ptr().cast(),
+                    destination.len(),
+                    source.as_ptr().cast(),
+                    0,
+                    source.len(),
+                ),
+            );
+        }
+        // No Submit: the queue's own, at half capacity (the status went first,
+        // so it is part of the batch).
+        assert_eq!(wait(array, 0), S_OK);
+        void(queue, 0x40);
+    }
+
+    /// Close() resolves a status entry the queue never ran to E_QUEUE_CLOSED
+    /// (#645), as the vendor's contract has it.
+    #[test]
+    fn close_resolves_an_unsubmitted_status_to_e_queue_closed() {
+        let _turn = turn();
+        let queue = queue_with(1, 8, AUTO_SUBMIT_DISABLED);
+        let array = status_array(1);
+        let source = [0x70u8; 32];
+        let mut destination = [0xCDu8; 32];
+        enqueue(
+            queue,
+            &request(
+                MEMORY_SOURCE,
+                destination.as_mut_ptr().cast(),
+                destination.len(),
+                source.as_ptr().cast(),
+                0,
+                source.len(),
+            ),
+        );
+        enqueue_status(queue, array, 0);
+        void(queue, 0x40); // Close, no Submit
+        assert_eq!(wait(array, 0), E_QUEUE_CLOSED);
+        assert!(destination.iter().all(|&b| b == 0xCD), "the read never ran");
     }
 
     #[test]
@@ -1756,7 +1896,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: 0, // AutoSubmitDisabled off: the queue submits itself
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2079,7 +2219,9 @@ mod tests {
         void(queue, 0x40);
         void(queue, 0x30);
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(result(array, 0), E_PENDING);
+        // The read never ran; its status entry resolves to the queue-closed
+        // error, not a completion.
+        assert_eq!(result(array, 0), E_QUEUE_CLOSED);
         assert_eq!(out, [0; 16]);
     }
 
@@ -2433,7 +2575,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"pages".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2578,14 +2720,18 @@ mod tests {
         );
 
         let before = scheduler().unwrap().lock().next_id;
-        let create_q: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
-            call(factory(), 0x50);
+        let create_q: extern "system" fn(
+            *mut c_void,
+            *const QueueDesc,
+            *const Guid,
+            Out,
+        ) -> HRESULT = call(factory(), 0x50);
         let desc = QueueDesc {
             source_type: 0,
             capacity: 8,
             priority: 0,
             name: c"null-out".as_ptr(),
-            unknown: 1,
+            options: AUTO_SUBMIT_DISABLED,
         };
         assert_eq!(
             create_q(factory(), &desc, std::ptr::null(), std::ptr::null_mut()),

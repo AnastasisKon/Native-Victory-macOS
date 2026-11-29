@@ -1524,6 +1524,16 @@ struct State<B: GraphicsBackend> {
     draw: DrawState,
 }
 
+/// What a direct dispatch or draw may ask of the GPU: the same hard caps the GPU's gate holds
+/// indirect records to (`victory-metal`'s `GATE` — 2^22 groups in all; 2^20 instances and 2^26
+/// vertices or indices in all), so a garbage argument cannot ask for unbounded work where a
+/// garbage record cannot either (#522). Past them, the work runs nothing, as an indirect
+/// record past them does; a console title's own counts come nowhere near (D3D12's per-dimension
+/// limits are far below), so the guard only ever answers garbage.
+const MAX_DIRECT_GROUPS: u128 = 1 << 22;
+const MAX_DIRECT_INSTANCES: u32 = 1 << 20;
+const MAX_DIRECT_VERTICES: u128 = 1 << 26;
+
 pub struct NativeList<B: GraphicsBackend> {
     pub(super) cmds: Vec<Cmd<B>>,
     /// Pass-trace lines (`VICTORY_TRACE_PASSES`), each with the command count when it was recorded;
@@ -1764,6 +1774,22 @@ impl<B: GraphicsBackend> NativeList<B> {
         indirect: Option<u64>,
         count: Option<(u64, u32)>,
     ) -> Result<(), String> {
+        // A direct dispatch past what the gate lets an indirect record ask (2^22 groups) runs
+        // nothing (#522), as an indirect record past it does: the title's own arguments are
+        // what they are, but a garbage one cannot ask the GPU for unbounded work. Refused
+        // before the pipeline is, as a console refuses more than 65,535 in one dimension.
+        if indirect.is_none() {
+            let total = groups
+                .into_iter()
+                .fold(1u128, |a, g| a.saturating_mul(u128::from(g as u64)));
+            if total > MAX_DIRECT_GROUPS {
+                static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                    tracing::warn!(?groups, total, "native: a direct dispatch of more than 2^22 groups runs nothing");
+                }
+                return Ok(());
+            }
+        }
         let pso = self
             .state
             .compute
@@ -2002,6 +2028,32 @@ impl<B: GraphicsBackend> NativeList<B> {
     }
 
     fn draw_call(&mut self, call: DrawCall) -> Result<(), String> {
+        // A direct draw or mesh dispatch past what the gate lets an indirect record ask runs
+        // nothing (#522), as an indirect record past it does. A console title's own counts
+        // come nowhere near these (D3D12's per-dimension limits are far below), so the guard
+        // only ever answers a garbage argument.
+        let past = match call {
+            DrawCall::Arrays { vertex_count, instance_count, .. } => {
+                instance_count > MAX_DIRECT_INSTANCES
+                    || u128::from(vertex_count) * u128::from(instance_count) > MAX_DIRECT_VERTICES
+            }
+            DrawCall::Indexed { index_count, instance_count, .. } => {
+                instance_count > MAX_DIRECT_INSTANCES
+                    || u128::from(index_count) * u128::from(instance_count) > MAX_DIRECT_VERTICES
+            }
+            DrawCall::Mesh { groups } => groups
+                .into_iter()
+                .fold(1u128, |a, g| a.saturating_mul(u128::from(g)))
+                > MAX_DIRECT_GROUPS,
+            DrawCall::Rects => false,
+        };
+        if past {
+            static REFUSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                tracing::warn!(?call, "native: a direct draw or mesh dispatch past the gate's caps (2^20 instances, 2^26 vertices, 2^22 groups) runs nothing");
+            }
+            return Ok(());
+        }
         let empty = match call {
             DrawCall::Arrays { vertex_count, instance_count, .. } => {
                 vertex_count == 0 || instance_count == 0

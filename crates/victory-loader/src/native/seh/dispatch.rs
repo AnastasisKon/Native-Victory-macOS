@@ -12,6 +12,25 @@ use super::unwind::{self, Bounds, RuntimeFunction, UNW_FLAG_EHANDLER, UNW_FLAG_U
 use crate::native::bridge::{SET_GS_BASE, call_win64};
 use crate::native::teb::{self, OFF_HOST_TSD, OFF_STACK_BASE, OFF_STACK_LIMIT};
 
+/// What the embedder runs before an aborting path ends the process: a bounded GPU stop,
+/// installed with [`set_before_abort`] (#522). The kernel's exit teardown can hang behind a
+/// wedged GPU holding tens of GB wired — the run of 2026-11-27 ended stuck in kernel exit
+/// with 13.7 GB — and waking the waiters and giving the residency sets back first is what
+/// lets the exit finish. Bounded by the embedder, so an aborting path never becomes a hang.
+static BEFORE_ABORT: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Installs what runs before an aborting path ends the process (a bounded GPU stop).
+pub fn set_before_abort(stop: fn()) {
+    *BEFORE_ABORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
+}
+
+/// Runs the embedder's stop, if one is installed.
+fn before_abort() {
+    if let Some(stop) = *BEFORE_ABORT.lock().unwrap_or_else(|e| e.into_inner()) {
+        stop();
+    }
+}
+
 /// A handler: a title's function (Windows ABI, run with the TEB) or ours.
 #[derive(Clone, Copy)]
 pub enum Handler {
@@ -519,12 +538,13 @@ unsafe fn dispatch(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
             let base = unwind::image_base_of(c.rip as usize);
             if let Ok(list) = std::env::var("VICTORY_PEEK") {
                 for entry in list.split(',') {
-                    let Some(at) = crate::peek::address(entry, &c.gpr, base) else { continue };
-                    // An address written down by hand can name nothing, and a fault taken here
-                    // would be a second one inside this dispatch, not the one being reported.
-                    match super::super::dump::read_checked(at) {
-                        Some(v) => tracing::warn!("peek {at:#x} = {v:#x}"),
-                        None => tracing::warn!("peek {at:#x} = not mapped"),
+                    // The read is checked: an address written down by hand can name nothing, and a
+                    // fault taken here would be a second one inside this dispatch, not the one
+                    // being reported.
+                    match crate::peek::read_entry(entry, &c.gpr, base, super::super::dump::read_checked) {
+                        crate::peek::Read::Value(v) => tracing::warn!("peek {entry} = {v:#x}"),
+                        crate::peek::Read::Unmapped => tracing::warn!("peek {entry} = not mapped"),
+                        crate::peek::Read::NoEntry => {}
                     }
                 }
             }
@@ -704,7 +724,12 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
                 // SAFETY: as above.
                 unsafe { resume(ctx) }
             }
-            EXCEPTION_EXECUTE_HANDLER => std::process::exit(code as i32),
+            // The title's own handler ends the process: the same stop as any aborting path
+            // (#522), before the kernel's exit teardown meets a wedged GPU.
+            EXCEPTION_EXECUTE_HANDLER => {
+                before_abort();
+                std::process::exit(code as i32);
+            }
             _ => {}
         }
     }
@@ -715,6 +740,7 @@ unsafe fn unhandled(ctx: *mut Context, rec: *mut ExceptionRecord) -> ! {
     // SAFETY: valid for the whole dispatch.
     let information = unsafe { (*rec).information };
     eprintln!("VIctory: unhandled exception {code:#010x} at {place} {information:x?}");
+    before_abort();
     std::process::abort();
 }
 
@@ -809,6 +835,7 @@ unsafe extern "C" fn unwind_ex(
         }
     }
     eprintln!("VIctory: RtlUnwindEx found no frame {target_frame:#x}");
+    before_abort();
     std::process::abort();
 }
 
@@ -1010,5 +1037,29 @@ pub mod api {
             };
         }
         EXCEPTION_CONTINUE_SEARCH_DISPOSITION
+    }
+}
+
+#[cfg(test)]
+mod before_abort_tests {
+    use super::*;
+
+    /// One test at a time: the hook is the process's.
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn the_embedder_stop_runs_before_an_abort() {
+        let _turn = turn();
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        set_before_abort(|| RAN.store(true, std::sync::atomic::Ordering::Release));
+        assert!(!RAN.load(std::sync::atomic::Ordering::Acquire));
+        before_abort();
+        assert!(RAN.load(std::sync::atomic::Ordering::Acquire));
+        // Without one installed, an aborting path goes on as it did.
+        *BEFORE_ABORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        before_abort();
     }
 }

@@ -17,6 +17,8 @@
 mod fields;
 #[cfg(test)]
 mod fields_tests;
+#[cfg(test)]
+mod isa_tests;
 mod opcodes;
 mod sp3;
 

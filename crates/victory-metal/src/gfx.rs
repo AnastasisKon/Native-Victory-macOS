@@ -1654,6 +1654,28 @@ impl GraphicsBackend for Metal {
     }
 
     fn submit_passes(&self, queue: &Queue, work: &PassSubmission<'_, Self>) -> Result<(), SubmitFailure> {
+        // Not queued behind a hung GPU (#522): a submission there will never run, and its
+        // fence signals and value writes are paid on the CPU here as a lost command buffer's
+        // are — so a title queue waiting on them goes on and the process can end — while the
+        // queue's order event moves past it, so nothing waits behind a value that never comes.
+        if gpu_hung() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::error!(
+                    "metal: the GPU has not finished a submission for {:.0}s and is taken as hung; \
+                     submissions from here are paid on the CPU and not queued, so nothing will run again. \
+                     Restart the process; the lines before this one say which command buffer hung.",
+                    LOST_ANYWAY.as_secs_f64()
+                );
+            });
+            let set_on_queue = queue.1.get();
+            if set_on_queue {
+                let n = queue.3.get();
+                queue.3.set(n + 1);
+            }
+            Owed::new(queue, work, set_on_queue).recover();
+            return Ok(());
+        }
         if self.trace_fails {
             report_in_flight();
             self.trace_enc.borrow_mut().clear();
@@ -2498,6 +2520,34 @@ fn recover_lost_after(behind_a_failure: std::time::Duration, anyway: std::time::
         });
     }
     lost.len()
+}
+
+/// The GPU taken as hung: from the first submission this old unfinished, later ones are dropped
+/// at submit ([`Metal::submit_passes`]) rather than queued behind it (#522) — more command
+/// buffers behind a hung GPU are more wired memory the exit has to drain, and the run this issue
+/// describes ended with 13 AGX restarts, a WindowServer reset and the process stuck in kernel
+/// exit holding 13.7 GB. [`LOST_ANYWAY`], not the 10 s the issue first had: legitimate world
+/// submissions have run 6-21 s (#80), so the bar for "will never run" is the one the repo already
+/// uses, and the hung submission itself is paid by [`recover_lost`] under the same rule.
+static HUNG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `flights` holds a submission unfinished for [`LOST_ANYWAY`] or longer.
+fn hung_behind(flights: &std::collections::VecDeque<Flight>) -> bool {
+    flights.front().is_some_and(|f| f.since.elapsed() >= LOST_ANYWAY)
+}
+
+/// True while the GPU is taken as hung: no new submission is queued behind it. Set once the
+/// oldest in-flight submission passes [`LOST_ANYWAY`], and then kept — the GPU does not get
+/// healthy again behind our back, and nothing would run after a reset anyway.
+fn gpu_hung() -> bool {
+    if HUNG.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    let hung = hung_behind(&flights());
+    if hung {
+        HUNG.store(true, std::sync::atomic::Ordering::Release);
+    }
+    hung
 }
 
 /// The process's shared events (queue order events, title fences, piece events), weakly, so a
@@ -4361,6 +4411,33 @@ mod owed_tests {
         // SAFETY: inside the region; the GPU is idle.
         unsafe { std::ptr::write_bytes(region.ptr, 0, 12 * 8) };
         check(1, 3);
+    }
+
+    #[test]
+    fn a_submission_is_dropped_behind_one_the_gpu_has_not_finished() {
+        // No device needed: the decision is on the flight list alone.
+        let owed = || std::sync::Arc::new(Owed::of(vec![], &[], 0));
+        let mut flying = std::collections::VecDeque::new();
+        // Nothing in flight, or a young one: not hung.
+        assert!(!hung_behind(&flying));
+        flying.push_back(Flight {
+            serial: 1,
+            queue: 0,
+            since: std::time::Instant::now(),
+            owed: owed(),
+        });
+        assert!(!hung_behind(&flying));
+        // One unfinished for LOST_ANYWAY: hung — later submissions are dropped behind it
+        // (#522), and a young one behind it does not help: the oldest is what counts.
+        flying.push_front(Flight {
+            serial: 0,
+            queue: 0,
+            since: std::time::Instant::now() - LOST_ANYWAY - std::time::Duration::from_secs(1),
+            owed: owed(),
+        });
+        assert!(hung_behind(&flying));
+        flying.pop_back();
+        assert!(hung_behind(&flying));
     }
 
     #[test]

@@ -319,6 +319,16 @@ fn main() -> Result<()> {
     victory_core::logging::init("info");
     #[cfg(target_os = "macos")]
     stop_gpu_on_signals();
+    // An aborting path (an unhandled exception, a failed unwind, the title's own handler
+    // ending the process) stops the GPU first, bounded shorter than the signals drain: its
+    // point is that the exit finishes, not that the GPU does (#522) — the kernel's exit
+    // teardown hung behind a wedged GPU holding 13.7 GB wired in the run of 2026-11-27.
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    victory_loader::native::seh::set_before_abort(|| {
+        let (in_flight, left) =
+            victory_gpu::stop_gpu(std::time::Duration::from_secs(1), std::time::Duration::from_secs(3));
+        tracing::warn!(in_flight, left, "stopped the GPU's work before the process ends");
+    });
     #[cfg(unix)]
     log_fatal_signals();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
@@ -420,6 +430,11 @@ fn main() -> Result<()> {
                 &title_args,
                 headless,
             )?;
+            // The title's exit drains as the signals do (#522): what the residency sets hold is
+            // given back before the process goes, not left to the driver's teardown (a run that
+            // hung the GPU left 19.7 GB "in use" after it exited, #357).
+            #[cfg(target_os = "macos")]
+            victory_gpu::stop_gpu(std::time::Duration::from_secs(3), std::time::Duration::from_secs(20));
             if code != 0 {
                 // Preserve all 32 bits of the Windows process status.
                 std::process::exit(code as i32);

@@ -130,8 +130,114 @@ pub extern "system" fn GetTickCount() -> u32 {
     GetTickCount64() as u32
 }
 
+/// The shortest sleep whose held time is not the title's.
+/// `VICTORY_SLEEP_HOLD=<ms>` sets it (default 100 ms); `0` gives the plain
+/// host Sleep, as XCL's #1288 does.
+static SLEEP_HOLD_MIN: LazyLock<Option<u32>> =
+    LazyLock::new(|| sleep_hold_min(std::env::var("VICTORY_SLEEP_HOLD").ok().as_deref()));
+const SLEEP_HOLD_DEFAULT_MS: u32 = 100;
+/// A held sleep polls at this rate, consuming none of the title's time.
+const SLEEP_HELD_POLL_MS: u32 = 5;
+/// A held sleep moves in steps of at most this, so held time can be held back.
+const SLEEP_STEP_MS: u32 = 20;
+
+/// `VICTORY_SLEEP_HOLD`: the shortest sleep whose held time is not counted
+/// (`None`: no sleep is held).
+fn sleep_hold_min(value: Option<&str>) -> Option<u32> {
+    match value.map(str::trim) {
+        None => Some(SLEEP_HOLD_DEFAULT_MS),
+        Some("0") => None,
+        Some(v) => Some(v.parse().unwrap_or(SLEEP_HOLD_DEFAULT_MS)),
+    }
+}
+
+/// `ms` of the title's time. A sleep of `min` or more is taken in steps of
+/// at most `SLEEP_STEP_MS`, and while `held` the steps are polls that
+/// consume none of it: a console title never waits on the host's pipeline
+/// builds, and a title's own stall check — a thread ticking with Sleep —
+/// must not count them as the title's and end the process (#642; XCL
+/// #1288, #505, #232). A shorter sleep is a poll (streaming, sound) and
+/// passes on as it is.
+fn title_sleep(ms: u32, min: u32, mut held: impl FnMut() -> bool, mut sleep: impl FnMut(u32)) {
+    if ms == 0 || ms < min {
+        return sleep(ms);
+    }
+    let mut left = ms;
+    while left > 0 {
+        if held() {
+            sleep(SLEEP_HELD_POLL_MS);
+            continue;
+        }
+        let step = left.min(SLEEP_STEP_MS).max(1);
+        sleep(step);
+        left -= step;
+    }
+}
+
 pub extern "system" fn Sleep(ms: u32) {
-    thread::sleep(Duration::from_millis(u64::from(ms)));
+    match *SLEEP_HOLD_MIN {
+        Some(min) => title_sleep(
+            ms,
+            min,
+            victory_backend::hold::title_held,
+            |ms| thread::sleep(Duration::from_millis(u64::from(ms))),
+        ),
+        None => thread::sleep(Duration::from_millis(u64::from(ms))),
+    }
+}
+
+#[cfg(test)]
+mod sleep_tests {
+    use super::*;
+
+    /// A sleep shorter than the threshold passes on as it is.
+    #[test]
+    fn a_short_sleep_is_a_poll() {
+        let mut slept = Vec::new();
+        title_sleep(50, 100, || false, |ms| slept.push(ms));
+        assert_eq!(slept, [50]);
+        title_sleep(0, 100, || true, |ms| slept.push(ms));
+        assert_eq!(slept, [50, 0]);
+    }
+
+    /// A long sleep moves in steps, so held time can be held back.
+    #[test]
+    fn a_long_sleep_steps() {
+        let mut slept = Vec::new();
+        title_sleep(100, 100, || false, |ms| slept.push(ms));
+        assert_eq!(slept, [20, 20, 20, 20, 20]);
+        slept.clear();
+        title_sleep(110, 100, || false, |ms| slept.push(ms));
+        assert_eq!(slept, [20, 20, 20, 20, 20, 10]);
+    }
+
+    /// Held time is not the title's: polls first, then the sleep resumes
+    /// where it left off.
+    #[test]
+    fn held_time_is_not_consumed() {
+        let mut polls = 0;
+        let mut slept = Vec::new();
+        title_sleep(
+            100,
+            100,
+            || {
+                polls += 1;
+                polls <= 3
+            },
+            |ms| slept.push(ms),
+        );
+        assert_eq!(slept, [5, 5, 5, 20, 20, 20, 20, 20]);
+    }
+
+    /// The threshold: unset is the default, 0 disables, garbage falls
+    /// back, a number is taken.
+    #[test]
+    fn the_threshold_parses() {
+        assert_eq!(sleep_hold_min(None), Some(100));
+        assert_eq!(sleep_hold_min(Some("0")), None);
+        assert_eq!(sleep_hold_min(Some(" 250 ")), Some(250));
+        assert_eq!(sleep_hold_min(Some("soon")), Some(100));
+    }
 }
 
 // Memory.

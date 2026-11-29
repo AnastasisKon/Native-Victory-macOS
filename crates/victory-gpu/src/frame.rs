@@ -39,6 +39,28 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_FRAME_INTERVAL_US=<microseconds>`: the pacing interval instead of the title's own,
+/// which its Series X profile sets to 33,333 (30 a second). A diagnostic for headroom: the title
+/// is paced by the tick this gives it, so a smaller interval is what asks whether a frame could
+/// come sooner, and a run that cannot hold the shorter one says so in dropped presents rather than
+/// in a slower loop.
+fn asked_interval() -> Option<Duration> {
+    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?;
+        match spec.trim().parse::<u64>() {
+            Ok(us) if us >= 1_000 && us <= 100_000 => Some(Duration::from_micros(us)),
+            _ => {
+                tracing::warn!(
+                    value = spec,
+                    "VICTORY_FRAME_INTERVAL_US: expected 1000 to 100000 microseconds; ignored"
+                );
+                None
+            }
+        }
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +71,19 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    // `VICTORY_FRAME_INTERVAL_US`: the pace this host runs at instead of the title's own — the
+    // Series X profile asks for 33,333 us, and nothing in the title decides anything else, so a
+    // smaller interval is the only way to see whether a frame could come faster than 30 a second.
+    let interval = asked_interval().unwrap_or(asked);
+    if interval == asked {
+        tracing::info!(?interval, "frame interval");
+    } else {
+        tracing::info!(?interval, ?asked, "frame interval (VICTORY_FRAME_INTERVAL_US)");
+    }
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()

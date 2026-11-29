@@ -719,8 +719,13 @@ fn scan_one(
     let (state, was_partial, pool) = watch_in(watched, |w| {
         known(w).map(|s| (s, w.partial.contains(&key), w.pools.get(&key).cloned()))
     })?;
-    SCAN_BUF.with(|scratch| {
-        let mut scratch = scratch.borrow_mut();
+    // Taken out of the thread's slot for the call, not borrowed in it: a big texture is read and
+    // hashed on the rayon pool from in here, and a worker waiting on those chunks can steal another
+    // texture's `scan_one` onto this same thread. That one finds the slot empty and grows a buffer
+    // of its own, where a borrow held across the wait panicked ("already borrowed") and the panic
+    // ended the scanner thread for the rest of the run.
+    let mut scratch = SCAN_BUF.take();
+    let scanned = {
         if scratch.len() < buf_len {
             scratch.resize(buf_len, 0);
         }
@@ -752,8 +757,10 @@ fn scan_one(
             unreadable
         };
         let hash = if big { hash_of(&whole) } else { h.finalize() };
-        Some(Scanned { key, entry, hash, unreadable, target, state, keep, bytes: whole })
-    })
+        Scanned { key, entry, hash, unreadable, target, state, keep, bytes: whole }
+    };
+    SCAN_BUF.set(scratch);
+    Some(scanned)
 }
 
 /// One round of the scanner: hashes the memory of each texture `watched` lists, without holding
@@ -813,13 +820,25 @@ fn scan_round(watched: &Watched, buf: &mut [u8]) {
     });
 }
 
+/// Threads of the scanner's own rayon pool. Its rounds, and the reads and hashes nested in them,
+/// run there and not on the global pool, where they kept the submissions' reads waiting.
+/// Guess: 2 keeps a round parallel without taking a large share of the cores.
+const SCAN_THREADS: usize = 2;
+
 fn start_scanner() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("victory texture scan".into()).spawn(|| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(SCAN_THREADS)
+                .thread_name(|i| format!("victory texture scan {i}"))
+                .build();
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                scan_round(&WATCH, &mut buf);
+                match &pool {
+                    Ok(pool) => pool.install(|| scan_round(&WATCH, &mut buf)),
+                    Err(_) => scan_round(&WATCH, &mut buf),
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         });
@@ -2703,6 +2722,22 @@ mod tests {
 
         watch_in(&w, |w| w.entries.insert(1, entry));
         assert_eq!(dirty_this_round(&w), [1].into());
+    }
+
+    #[test]
+    fn a_round_of_big_textures_survives_a_worker_stealing_a_scan_into_a_scan() {
+        // A big texture is read and hashed on the rayon pool from inside its `scan_one`; a worker
+        // waiting on those chunks steals another texture's `scan_one` onto the same thread. Two
+        // threads, many big textures and a few rounds make that steal all but certain.
+        let src: Vec<u8> = (0..(2 << 20) + 1).map(|i| (i % 251) as u8).collect();
+        let entry = (src.as_ptr() as usize, src.len(), false, 0);
+        let w = watched((0..16).map(|k| (k, entry)).collect::<HashMap<_, _>>());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        assert_eq!(pool.install(|| dirty_this_round(&w)).len(), 16);
+        for _ in 0..20 {
+            assert!(pool.install(|| dirty_this_round(&w)).is_empty());
+        }
+        assert!(seen(&w).values().all(|&h| h == blake3::hash(&src)));
     }
 
     #[test]

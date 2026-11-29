@@ -1964,7 +1964,10 @@ fn multi_mip_array_and_placed_depth_twins_preserve_all_subresources_and_remirror
         let twin = t.host.twin_of(&tex).expect("multi-mip depth twin");
         // Entry 24 (outside any 16-entry bound table) must be re-mirrored immediately onto the twin.
         assert!(t.host.is_mirrored(start + 24 * 32), "bindless SRV at index 24 was immediately re-mirrored");
-        assert_eq!(t.host.run_twin_copies_for_test(true, &tex), 1);
+        // The tests share one title: another test's compute pass, run between the mirrors above and
+        // this call, copies every depth-newer twin too. Either way the twin now holds the depth
+        // texture's contents; the copies checked below run under this one lock.
+        assert!(t.host.run_twin_copies_for_test(true, &tex) <= 1);
         let mut expected = Vec::new();
         for mip in 0..4usize {
             let w = (16 >> mip).max(1);

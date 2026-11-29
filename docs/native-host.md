@@ -1115,6 +1115,24 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
   reference Windows host shipped beside this data, on an RX 7900 XTX, reports 13-20 fps in the
   prologue and 6-10 in a street chase, so world frame rate here is a matter of the arm64
   recompilation (below) rather than more Metal or HLE work.
+* **The title's frame-delta clamp is one function, and the site is known.** The timers are clamped
+  to `[0, 1/15]` s in `image+0x8df00..0x8e040`: `vmovss xmm0,[image+0x6159ec0]` (`c5 fa 10 05` at
+  `image+0x8df76`, the 1/15), `vcmpltss xmm1,xmm6,0`, `vminss xmm0,xmm0,xmm6` (`c5 fa 5d c6` at
+  `image+0x8df8e`), `vandnps xmm6,xmm1,xmm0` — that is `x = (x < 0) ? 0 : min(1/15, x)` — then it
+  stores the result at `[0x149dd7e20 + 4*idx + 0x9b4]` and in `0x149dd804c`, `idx` from
+  `0x14a210d10`, behind a once flag at `0x149df726c`. One function for a table of timers is why the
+  fork that lifts this clamp reports it as "all seven clamped timers" at once, and it is why below
+  15 fps the world runs in slow motion here (our dips reach 8.8 to 14.5 fps).
+  Found by mapping each of the five copies of the f32 1/15 in the image to its RVA, then scanning
+  all 99,875,324 four-byte windows of `.text` for RIP-relative displacements that resolve to them
+  (`numpy` sliding windows, sign-extended disp32) — 66 references, of which none is a
+  memory-operand `vminss`, because the bound is loaded into a register first — and taking the
+  function bounds from `.pdata` (299,264 `RUNTIME_FUNCTION`s) so the disassembly is aligned:
+  `llvm-objdump -d --no-show-raw-insn --x86-asm-syntax=intel --start-address=0x14008df00
+  --stop-address=0x14008e040 <title exe>`. **Not patched in the tree yet**: the intended patch
+  rewrites the `disp32` of the `vmovss` at `image+0x8df76` to point at an existing float in the
+  image of the wanted maximum (0.25 exists), keeping the instruction's 8-byte length, and refuses
+  if those bytes are not what is written above.
 * `victory_formats::texture::Layout::walk` precomputes column block offsets and low-bit contiguous micro-runs (`1` to `32` bytes) for XOR swizzle modes (`_X`, `_T`) and hoists the per-slice and per-row address/XOR terms out of the inner column loop, cutting a `2048x2048` `SW_64KB_S_X` detile to ~1.3 ms at 4 B/element and ~5.6 ms at 16 B/element (`texture::xor_tests::walk_matches_per_element_xor_address_across_modes`, `texture::xor_tests::partial_xor_runs_with_pipe_bank_xor_round_trip_every_element_size`).
 * The suspect that two descriptions placed at one address release each other in turn ("Placed textures are released" below): the trace counts the placements that replace another at their address, and those of them that had been at that address before. In 260 s of world, 32,291 were replaced and 5,715 of them (18%) were returns, against 62,656 first uploads. It happens, but it is under a tenth of the first uploads and not what makes the world slow.
 * Still open: whole checks of textures whose writes the samples miss fill `WHOLE_BUDGET` at every submission and mostly find nothing (the scanner reads the same textures on its own thread); nearly half the textures read have memory that cannot be read at once and are read page by page; the submitting thread waits for its reads; the probes are budgets a submission (2 ms for the hot textures, 2 ms for the blank ones, at least 32 of each), which at 30 submissions a frame is over 100 ms a frame; hot textures cool one probe at a time, so thousands stay hot for minutes; `mach_vm_read_overwrite` on 6 threads reads about twice as fast as on one, not six times.

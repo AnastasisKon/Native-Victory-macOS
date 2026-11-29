@@ -118,9 +118,34 @@ extern "C" fn ffxConfigure(_context: *mut *mut c_void, desc: *mut Header) -> u32
 }
 
 /// No description of FSR's has an answer here (MetalFX works its memory out itself), so a query is
-/// refused rather than left unfilled.
+/// refused rather than left unfilled — and named, once per kind, because a refused query is what
+/// stops the title from configuring an upscale whose render size is smaller than its output: the
+/// run that first asked for one (`VICTORY_UPSCALER=7 VICTORY_RENDER_SCALE=0.5`) never created a
+/// context, and the kind is what says which answer it was missing.
 extern "C" fn ffxQuery(_context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    if desc.is_null() { PARAMETER } else { UNKNOWN_TYPE }
+    if desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a description whose header it filled.
+    let kind = unsafe { (*desc).kind };
+    static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let first = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.contains(&kind) {
+            false
+        } else {
+            said.push(kind);
+            true
+        }
+    };
+    if first {
+        tracing::warn!(
+            kind = format_args!("{kind:#x}"),
+            "FidelityFX: a query has no answer here (MetalFX works its memory out itself); the \
+             title asked for this description and got a refusal"
+        );
+    }
+    UNKNOWN_TYPE
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {

@@ -1591,6 +1591,119 @@ fn dropped(why: &'static str) {
     trace_reason(why);
 }
 
+/// `VICTORY_FRAME_GRID=<n>`: on every `n`-th frame the counters are logged for, the presented
+/// drawable also becomes a grid of 32 by 18 average colours (four bits a channel, `rgb` per cell),
+/// with the frame's mean and how many cells differ.
+///
+/// A frame cannot be seen from a log file any other way, and a report of "bad graphics" says
+/// nothing a reader can act on: black, a single colour, a frozen menu, snow and a wrong colour
+/// space all read off this grid at once, and two runs can be compared line for line.
+pub(crate) fn log_frame_grid(frame: u64) {
+    static EVERY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_FRAME_GRID")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+    });
+    let Some(every) = every else { return };
+    if frame % every != 0 {
+        return;
+    }
+    let Some((w, h, bgra)) = last_frame() else { return };
+    // `VICTORY_FRAME_DUMP=<path prefix>`: the same frames as uncompressed BMPs, so a reader can look
+    // at the picture instead of a summary of it. Written beside the log, never in the repository.
+    if let Some(prefix) = std::env::var("VICTORY_FRAME_DUMP").ok().filter(|p| !p.is_empty()) {
+        write_bmp(&format!("{prefix}-{frame}.bmp"), w, h, &bgra);
+    }
+    const COLS: usize = 96;
+    const ROWS: usize = 54;
+    if w < COLS || h < ROWS {
+        return;
+    }
+    let mut mean = [0u64; 3];
+    let mut cells: Vec<(u64, u64, u64)> = Vec::with_capacity(COLS * ROWS);
+    for row in 0..ROWS {
+        let mut line = String::with_capacity(COLS * 4);
+        for col in 0..COLS {
+            let x0 = col * w / COLS;
+            let x1 = ((col + 1) * w / COLS).max(x0 + 1);
+            let y0 = row * h / ROWS;
+            let y1 = ((row + 1) * h / ROWS).max(y0 + 1);
+            let step_x = (x1 - x0).div_ceil(8).max(1);
+            let step_y = (y1 - y0).div_ceil(8).max(1);
+            let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+            for y in (y0..y1).step_by(step_y) {
+                for x in (x0..x1).step_by(step_x) {
+                    let i = (y * w + x) * 4;
+                    // SAFETY-free: the pixels `read_last` filled, `w * h * 4` bytes.
+                    let (b, g, r) = (bgra[i] as u64, bgra[i + 1] as u64, bgra[i + 2] as u64);
+                    sr += r;
+                    sg += g;
+                    sb += b;
+                    n += 1;
+                }
+            }
+            let (r, g, b) = (sr / n.max(1), sg / n.max(1), sb / n.max(1));
+            mean[0] += r;
+            mean[1] += g;
+            mean[2] += b;
+            line.push_str(&format!("{:x}{:x}{:x} ", r >> 4, g >> 4, b >> 4));
+            cells.push((r >> 4, g >> 4, b >> 4));
+        }
+        tracing::info!(frame, row, cells = %line, "frame grid row");
+    }
+    let n = (COLS * ROWS) as u64;
+    let mut distinct = cells;
+    distinct.sort_unstable();
+    distinct.dedup();
+    tracing::info!(
+        frame,
+        size = format_args!("{w}x{h}"),
+        mean = format_args!("{:02x}{:02x}{:02x}", mean[0] / n, mean[1] / n, mean[2] / n),
+        distinct = distinct.len(),
+        "frame grid"
+    );
+}
+
+/// `bgra` (the presented drawable, `w` by `h`, `w * 4` bytes a row) as a 24-bit BMP, bottom row
+/// first as the format wants it. A failed write is a warning, never a stop: this is a diagnostic.
+fn write_bmp(path: &str, w: usize, h: usize, bgra: &[u8]) {
+    use std::io::Write;
+    let row = (w * 3).div_ceil(4) * 4;
+    let body = row * h;
+    let mut header = Vec::with_capacity(54);
+    header.extend_from_slice(b"BM");
+    header.extend_from_slice(&((54 + body) as u32).to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&54u32.to_le_bytes());
+    header.extend_from_slice(&40u32.to_le_bytes());
+    header.extend_from_slice(&(w as i32).to_le_bytes());
+    header.extend_from_slice(&(h as i32).to_le_bytes());
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&24u16.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&(body as u32).to_le_bytes());
+    header.extend_from_slice(&[0u8; 16]);
+    let mut out = vec![0u8; row * h];
+    for y in 0..h {
+        let src = &bgra[y * w * 4..(y + 1) * w * 4];
+        let dst = (h - 1 - y) * row;
+        for x in 0..w {
+            out[dst + x * 3] = src[x * 4];
+            out[dst + x * 3 + 1] = src[x * 4 + 1];
+            out[dst + x * 3 + 2] = src[x * 4 + 2];
+        }
+    }
+    match std::fs::File::create(path).and_then(|mut f| {
+        f.write_all(&header)?;
+        f.write_all(&out)
+    }) {
+        Ok(()) => tracing::info!(path, "frame dumped"),
+        Err(e) => tracing::warn!(path, error = %e, "frame not dumped"),
+    }
+}
+
 /// A warning logged once per distinct `what` for the run.
 pub(crate) fn warn_once(what: &'static str) {
     static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
@@ -1637,6 +1750,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     #[cfg(not(target_os = "macos"))]
     let footprint_mb = 0usize;
     tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, metal_mb, footprint_mb, heap_cleared, dropped_unset_root, dropped_unmapped, dropped_failed, typed_views, resource_heaps, "native draws so far");
+    log_frame_grid(frame);
     if let Some(n) = super::host::heap_set_trace()
         && let Some([all, idle, never]) = with_title(|t| t.host.heap_set_report(n)).flatten()
     {
@@ -1842,6 +1956,55 @@ pub(crate) fn install_test_render_pipeline(
     with_title(|t| {
         t.pipelines.insert(key, Pipe::Render(pso, None));
     });
+}
+
+/// Records one MetalFX upscale of the title's frame into one of its own textures: `color` at the
+/// input size, `out` at the output size, and `depth` and `motion` (either both, for a temporal
+/// upscale, or both null, for a spatial one). False when they are not textures the host has, or
+/// the list is not one of ours: the caller then keeps its own path.
+pub(crate) fn metalfx(
+    this: This,
+    color: This,
+    depth: This,
+    motion: This,
+    out: This,
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    reset: bool,
+) -> bool {
+    with_list(this, |t, l| {
+        let (Some(color), Some(out)) = (t.texture_of(color as usize), t.texture_of(out as usize))
+        else {
+            return false;
+        };
+        let frame = match (depth.is_null(), motion.is_null()) {
+            (true, true) => None,
+            (false, false) => match (
+                t.texture_of(depth as usize),
+                t.texture_of(motion as usize),
+            ) {
+                (Some(depth), Some(motion)) => Some((depth, motion)),
+                _ => return false,
+            },
+            // One without the other is not a frame MetalFX can accumulate from.
+            _ => return false,
+        };
+        l.list.metalfx(color, frame, out, jitter, motion_scale, reset);
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Whether this host has the MetalFX upscaler an upscale would need: the temporal one when a frame
+/// brings depth and motion vectors, the spatial one otherwise.
+pub(crate) fn metalfx_available() -> bool {
+    victory_metal::metalfx::spatial()
+}
+
+/// Whether the system has MetalFX's temporal scaler, which is what an upscale carrying depth and
+/// motion vectors becomes (and the only one that can: the spatial scaler takes colour alone).
+pub(crate) fn metalfx_temporal() -> bool {
+    victory_metal::metalfx::temporal()
 }
 
 pub(crate) fn dispatch(this: This, x: u32, y: u32, z: u32) {

@@ -172,6 +172,18 @@ pub const OWN_SCALE: Site = Site {
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
 
+/// FidelityFX's render-size method, +0x28ef680, picks its scale between two float constants by the
+/// Series S flag: `jne` to the 2/3 at `0x14615d95c`, else the 1.0 at `0x145fc6ed8` a Series X
+/// renders at. Both constants are shared with the rest of the image (37,607 and 46 references), so
+/// neither may be patched; the branch is private to this method, and a `jmp` makes a Series X render
+/// at the 2/3 a Series S renders at — which is what makes its upscale a real one (a smaller render
+/// into a larger output) instead of 4K into 4K, which the title itself asserts on at +0x2219650.
+pub const FFX_SCALE: Site = Site {
+    at: 0x28ef6a6,
+    what: "the FidelityFX upscaler's render scale (the branch that picks 2/3 over 1.0)",
+    bytes: &[0x75, 0x0a],
+};
+
 /// The upscaler picker, +0x7e93f0, to its first `ret`.
 pub const PICKER: Site = Site {
     at: 0x7e93f0,
@@ -219,6 +231,11 @@ pub fn own_scale_code(scale: f32) -> Vec<u8> {
     let mut c = OWN_SCALE.bytes[..6].to_vec();
     c.extend(scale.to_le_bytes());
     c
+}
+
+/// What goes at [`FFX_SCALE`]: the same jump, unconditional (`jne` to `jmp`).
+pub fn ffx_scale_code() -> Vec<u8> {
+    vec![0xeb, FFX_SCALE.bytes[1]]
 }
 
 /// `mov eax, kind ; ret`.
@@ -473,6 +490,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if let Some(s) = asked_render_scale() {
         asked.push((vec![(&OWN_SCALE, own_scale_code(s))], format!("{s}")));
+        // FidelityFX's render size has no exact fraction to give (its two constants are shared), so
+        // a render scale asks it for the 2/3 a Series S renders at, and the line says which.
+        if s < 1.0 && asked_upscaler() == Some(7) {
+            asked.push((
+                vec![(&FFX_SCALE, ffx_scale_code())],
+                format!("{s} (FidelityFX renders at 2/3)"),
+            ));
+        }
     }
     if let Some(kind) = asked_upscaler() {
         asked.push((

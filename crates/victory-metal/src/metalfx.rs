@@ -16,9 +16,14 @@
 //!
 //! The title's depth and motion-vector passes are not identified by this backend: nothing here
 //! knows which of its textures holds either, so [`Temporal`] and [`Interpolator`] have no caller
-//! yet. Both are wrapped and both have a test that runs one on this machine's GPU and waits for it:
-//! what is missing for them is the title's depth and motion vectors, not the MetalFX side. Once a
-//! pass does identify those textures, it sets them on one of these and encodes.
+//! yet. Both are wrapped and both have a test that runs one on this machine's GPU and waits for it.
+//! What they need is the frame's depth and motion vectors, which the title already names in its
+//! FidelityFX dispatch (`victory_hle::modules::fidelityfx`), so no pass has to be identified first:
+//! a caller hands them over through [`Upscale`], which is made in the mode its inputs allow.
+//!
+//! [`Upscale`] is that seam: the temporal scaler where the caller has depth and motion vectors and
+//! the system has it, the spatial one everywhere else, so a caller does not have to know which
+//! exists. `gfx::Texture::mtl` is what lets a caller outside this crate give it a title texture.
 
 use objc2::msg_send;
 use objc2::rc::Retained;
@@ -39,6 +44,59 @@ fn load() -> bool {
 /// A class of the framework, or `None` when the system does not have it.
 fn class(name: &'static std::ffi::CStr) -> Option<&'static AnyClass> {
     load().then(|| AnyClass::get(name)).flatten()
+}
+
+/// What `VICTORY_METALFX` asks for: one variable, two modes, because they are one feature seen
+/// from two sides and a run must not be able to ask for one and be refused by the other.
+///
+/// * `spatial` — the present pass scales the title's plane with MetalFX's spatial upscaler instead
+///   of sampling it with its bilinear full-screen triangle;
+/// * `upscale` — the title's own FidelityFX upscale is served by MetalFX
+///   (`victory_hle::modules::metalfx_ffx`), so its DLLs do not run. Its output is already the
+///   frame the present pass takes, so these are alternatives for one frame, not a combination.
+///
+/// Comma-separated, `1` meaning `spatial` as before, and anything else is said once and ignored.
+pub fn modes() -> Modes {
+    static MODES: std::sync::OnceLock<Modes> = std::sync::OnceLock::new();
+    *MODES.get_or_init(|| {
+        let Ok(value) = std::env::var("VICTORY_METALFX") else {
+            return Modes::default();
+        };
+        parse_modes(&value)
+    })
+}
+
+/// [`modes`] without the cache, so what a value means can be tested without the environment.
+fn parse_modes(value: &str) -> Modes {
+    {
+        let mut modes = Modes::default();
+        for mode in value.split(',') {
+            match mode.trim() {
+                "spatial" | "1" => modes.spatial = true,
+                "upscale" => modes.upscale = true,
+                // `temporal` is the temporal scaler of the title's own dispatch, which `upscale`
+                // already covers; naming it alone is not a mode of the present pass.
+                "temporal" => modes.temporal = true,
+                "" => {}
+                other => tracing::warn!(
+                    value = other,
+                    "VICTORY_METALFX: expected `spatial` and/or `upscale` (comma-separated); this entry is ignored"
+                ),
+            }
+        }
+        modes
+    }
+}
+
+/// The modes of [`modes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modes {
+    /// The present pass scales the title's plane up with MetalFX's spatial upscaler.
+    pub spatial: bool,
+    /// The title's own FidelityFX upscale is served by MetalFX.
+    pub upscale: bool,
+    /// The temporal scaler was named: `upscale` covers it, so it changes nothing on its own.
+    pub temporal: bool,
 }
 
 /// Whether the system has MetalFX's spatial upscaler.
@@ -127,6 +185,173 @@ impl Spatial {
     }
 }
 
+/// Which of MetalFX's two upscalers a caller has the inputs for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Colour only: every frame is scaled on its own.
+    Spatial,
+    /// Colour, depth and motion vectors: frames accumulate, which is what keeps a scaled image
+    /// still in the parts of it that do not move.
+    Temporal,
+}
+
+/// The formats of the textures an upscale reads and writes. One in [`Mode::Spatial`] has no depth
+/// or motion texture, which [`Formats::spatial`] leaves at a value nothing reads.
+#[derive(Clone, Copy)]
+pub struct Formats {
+    pub color: MTLPixelFormat,
+    pub depth: MTLPixelFormat,
+    pub motion: MTLPixelFormat,
+    pub out: MTLPixelFormat,
+}
+
+impl Formats {
+    /// The formats of a caller with colour only.
+    pub fn spatial(color: MTLPixelFormat, out: MTLPixelFormat) -> Self {
+        Self {
+            color,
+            depth: MTLPixelFormat::Invalid,
+            motion: MTLPixelFormat::Invalid,
+            out,
+        }
+    }
+}
+
+/// What a scaler is told about one frame besides its textures: where the frame's projection was
+/// jittered, how its motion vectors are scaled, and whether the history must be dropped. A
+/// temporal upscale accumulates across frames, so these are what keep it from smearing; a spatial
+/// one reads none of them.
+#[derive(Clone, Copy)]
+pub struct View {
+    /// In pixels of the input, the offset the frame was rendered with.
+    pub jitter: [f32; 2],
+    /// Multiplied with the motion vectors before they are used. The title's FidelityFX dispatch
+    /// carries a scale of its own, and MetalFX takes the vectors in pixels of the render target.
+    pub motion_scale: [f32; 2],
+    /// Drop the history: the first frame, and after a cut or a teleport.
+    pub reset: bool,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            jitter: [0.0; 2],
+            motion_scale: [1.0; 2],
+            reset: true,
+        }
+    }
+}
+
+/// What one frame hands an [`Upscale`]: its colour, and, in [`Mode::Temporal`], its depth and its
+/// motion vectors.
+pub enum Inputs<'a> {
+    ColorOnly,
+    ColorDepthMotion {
+        depth: &'a ProtocolObject<dyn MTLTexture>,
+        motion: &'a ProtocolObject<dyn MTLTexture>,
+    },
+}
+
+/// One MetalFX upscale of an input size into an output size: the spatial scaler, or the temporal
+/// one when the caller has depth and motion vectors and the system has it. Unlike [`Spatial`] and
+/// [`Temporal`], a caller does not have to know which of them it can use.
+pub struct Upscale {
+    which: Which,
+    mode: Mode,
+    input: (usize, usize),
+    output: (usize, usize),
+}
+
+enum Which {
+    Spatial(Spatial),
+    Temporal(Temporal),
+}
+
+impl Upscale {
+    /// An upscale in `asked`'s mode, or in [`Mode::Spatial`] where the system has no temporal
+    /// scaler; `None` where it has no MetalFX at all. `Err` is the system's own reason (an
+    /// unsupported format, say).
+    pub fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        asked: Mode,
+        input: (usize, usize),
+        output: (usize, usize),
+        formats: Formats,
+    ) -> Result<Option<Self>, String> {
+        let temporal = asked == Mode::Temporal && temporal();
+        let (which, mode) = if temporal {
+            match Temporal::new(
+                device,
+                input,
+                output,
+                formats.color,
+                formats.depth,
+                formats.motion,
+                formats.out,
+            )? {
+                Some(t) => (Which::Temporal(t), Mode::Temporal),
+                None => return Ok(None),
+            }
+        } else {
+            match Spatial::new(device, input, output, formats.color, formats.out)? {
+                Some(s) => (Which::Spatial(s), Mode::Spatial),
+                None => return Ok(None),
+            }
+        };
+        Ok(Some(Self {
+            which,
+            mode,
+            input,
+            output,
+        }))
+    }
+
+    /// The mode it ended up in: the one asked for, or [`Mode::Spatial`] where the system had no
+    /// temporal scaler.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// The input and output sizes it was made for.
+    pub fn sizes(&self) -> ((usize, usize), (usize, usize)) {
+        (self.input, self.output)
+    }
+
+    /// Whether [`Self::encode`] would encode `inputs`: a temporal upscale needs the frame's depth
+    /// and motion vectors, which is what makes it one.
+    pub fn takes(&self, inputs: &Inputs<'_>) -> bool {
+        match (self.mode, inputs) {
+            (Mode::Spatial, _) | (Mode::Temporal, Inputs::ColorDepthMotion { .. }) => true,
+            (Mode::Temporal, Inputs::ColorOnly) => false,
+        }
+    }
+
+    /// Scales `color` into `out` on `cb`, from `inputs` and, in [`Mode::Temporal`], `reset` on the
+    /// first frame and after a cut. False, having encoded nothing, when the mode is temporal and
+    /// `inputs` has no depth and motion vectors: a caller keeps its own path rather than scale a
+    /// frame the scaler cannot accumulate from.
+    pub fn encode(
+        &self,
+        cb: &ProtocolObject<dyn MTLCommandBuffer>,
+        color: &ProtocolObject<dyn MTLTexture>,
+        inputs: Inputs<'_>,
+        out: &ProtocolObject<dyn MTLTexture>,
+        view: View,
+    ) -> bool {
+        match (&self.which, inputs) {
+            (Which::Spatial(s), _) => {
+                s.encode(cb, color, out);
+                true
+            }
+            (Which::Temporal(t), Inputs::ColorDepthMotion { depth, motion }) => {
+                t.encode(cb, color, depth, motion, out, view);
+                true
+            }
+            (Which::Temporal(_), Inputs::ColorOnly) => false,
+        }
+    }
+}
+
 /// One MetalFX temporal upscaler: the spatial one, plus this frame's depth and motion vectors and a
 /// reset flag, which is what lets it accumulate across frames instead of scaling each on its own.
 pub struct Temporal {
@@ -178,12 +403,8 @@ impl Temporal {
         Ok(Some(Self { object }))
     }
 
-    /// Scales `color` into `out` on `cb`, from this frame's `depth` and `motion` vectors. `reset`
-    /// goes on the first frame and after a cut: history from before one would smear across it.
-    ///
-    /// The jitter offset is left at zero, and the motion vectors are taken to be in pixels. A
-    /// caller whose vectors are in another unit, or that jitters its projection, sets
-    /// `motionVectorScaleX`/`Y` and `jitterOffsetX`/`Y` itself; this is the plain per-frame path.
+    /// Scales `color` into `out` on `cb`, from this frame's `depth` and `motion` vectors, with
+    /// `view`'s jitter, motion-vector scale and reset.
     pub fn encode(
         &self,
         cb: &ProtocolObject<dyn MTLCommandBuffer>,
@@ -191,7 +412,7 @@ impl Temporal {
         depth: &ProtocolObject<dyn MTLTexture>,
         motion: &ProtocolObject<dyn MTLTexture>,
         out: &ProtocolObject<dyn MTLTexture>,
-        reset: bool,
+        view: View,
     ) {
         // SAFETY: the scaler's own messages, with textures of the sizes and formats it was made
         // for; the command buffer is the caller's.
@@ -200,11 +421,11 @@ impl Temporal {
             let _: () = msg_send![&*self.object, setDepthTexture: depth];
             let _: () = msg_send![&*self.object, setMotionTexture: motion];
             let _: () = msg_send![&*self.object, setOutputTexture: out];
-            let _: () = msg_send![&*self.object, setReset: Bool::new(reset)];
-            let _: () = msg_send![&*self.object, setMotionVectorScaleX: 1.0f32];
-            let _: () = msg_send![&*self.object, setMotionVectorScaleY: 1.0f32];
-            let _: () = msg_send![&*self.object, setJitterOffsetX: 0.0f32];
-            let _: () = msg_send![&*self.object, setJitterOffsetY: 0.0f32];
+            let _: () = msg_send![&*self.object, setReset: Bool::new(view.reset)];
+            let _: () = msg_send![&*self.object, setMotionVectorScaleX: view.motion_scale[0]];
+            let _: () = msg_send![&*self.object, setMotionVectorScaleY: view.motion_scale[1]];
+            let _: () = msg_send![&*self.object, setJitterOffsetX: view.jitter[0]];
+            let _: () = msg_send![&*self.object, setJitterOffsetY: view.jitter[1]];
             let _: () = msg_send![&*self.object, encodeToCommandBuffer: cb];
         }
     }
@@ -293,7 +514,33 @@ impl Interpolator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Interpolator, Spatial, Temporal, interpolator, spatial, temporal};
+
+    /// One switch, two modes: the present pass's scaling and the title's own upscale are asked for
+    /// by the same variable, so a run that asks for one is never refused by the other's reader.
+    #[test]
+    fn the_metalfx_switch_names_the_modes_it_has() {
+        assert_eq!(parse_modes(""), Modes::default());
+        assert_eq!(parse_modes("spatial"), Modes { spatial: true, ..Modes::default() });
+        assert_eq!(parse_modes("1"), Modes { spatial: true, ..Modes::default() });
+        // `upscale` is the mode that was read as an error before both readers shared this parser.
+        assert_eq!(parse_modes("upscale"), Modes { upscale: true, ..Modes::default() });
+        assert_eq!(
+            parse_modes("spatial,upscale"),
+            Modes { spatial: true, upscale: true, ..Modes::default() }
+        );
+        // Spaces and empty entries cost nothing; `temporal` is `upscale`'s scaler named on its own.
+        assert_eq!(parse_modes(" spatial , "), Modes { spatial: true, ..Modes::default() });
+        assert_eq!(parse_modes("temporal"), Modes { temporal: true, ..Modes::default() });
+        // An entry that names nothing is ignored rather than taking the others with it.
+        assert_eq!(
+            parse_modes("bogus,upscale"),
+            Modes { upscale: true, ..Modes::default() }
+        );
+    }
+    use super::{
+        Interpolator, Modes, Spatial, Temporal, Upscale, interpolator, parse_modes, spatial,
+        temporal,
+    };
     use crate::metal::Metal;
     use objc2::runtime::ProtocolObject;
     use objc2_metal::{
@@ -412,7 +659,7 @@ mod tests {
         };
         let q = m.dev.newCommandQueue().unwrap();
         let cb = q.commandBuffer().unwrap();
-        scaler.encode(&cb, &src, &src_depth, &src_motion, &dst, true);
+        scaler.encode(&cb, &src, &src_depth, &src_motion, &dst, super::View::default());
         cb.commit();
         cb.waitUntilCompleted();
         assert_eq!(
@@ -455,6 +702,146 @@ mod tests {
             cb.status(),
             MTLCommandBufferStatus::Completed,
             "the generated frame did not complete"
+        );
+    }
+    /// The formats an upscale of 64x64 colour, depth and motion vectors into 128x128 takes.
+    fn formats_temporal() -> super::Formats {
+        super::Formats {
+            color: MTLPixelFormat::BGRA8Unorm,
+            depth: MTLPixelFormat::Depth32Float,
+            motion: MTLPixelFormat::RGBA16Float,
+            out: MTLPixelFormat::BGRA8Unorm,
+        }
+    }
+
+    /// A caller that has depth and motion vectors gets the temporal scaler where the system has
+    /// one, and the spatial one everywhere else: it never has to ask which exists.
+    #[test]
+    fn an_upscale_takes_the_mode_its_inputs_allow() {
+        if !spatial() {
+            return;
+        }
+        let m = Metal::new().unwrap();
+        let asked = Upscale::new(
+            &m.dev,
+            super::Mode::Temporal,
+            (64, 64),
+            (128, 128),
+            formats_temporal(),
+        )
+        .unwrap();
+        let Some(asked) = asked else {
+            println!("MetalFX: no upscale on this system");
+            return;
+        };
+        let expected = if temporal() {
+            super::Mode::Temporal
+        } else {
+            super::Mode::Spatial
+        };
+        assert_eq!(asked.mode(), expected, "the mode the inputs allow");
+        assert_eq!(asked.sizes(), ((64, 64), (128, 128)));
+
+        let spatial_only = Upscale::new(
+            &m.dev,
+            super::Mode::Spatial,
+            (64, 64),
+            (128, 128),
+            super::Formats::spatial(MTLPixelFormat::BGRA8Unorm, MTLPixelFormat::BGRA8Unorm),
+        )
+        .unwrap()
+        .expect("a spatial upscale where MetalFX exists");
+        assert_eq!(spatial_only.mode(), super::Mode::Spatial);
+    }
+
+    /// A temporal upscale refuses a frame with colour only, and says so instead of encoding: the
+    /// caller keeps its own path rather than scale a frame the scaler cannot accumulate from.
+    #[test]
+    fn a_temporal_upscale_will_not_take_colour_only() {
+        if !temporal() {
+            return;
+        }
+        let m = Metal::new().unwrap();
+        let Some(up) = Upscale::new(
+            &m.dev,
+            super::Mode::Temporal,
+            (64, 64),
+            (128, 128),
+            formats_temporal(),
+        )
+        .unwrap() else {
+            return;
+        };
+        assert_eq!(up.mode(), super::Mode::Temporal);
+        assert!(
+            !up.takes(&super::Inputs::ColorOnly),
+            "it would take colour only"
+        );
+        let (color, out) = (texture(&m, 64, 64), texture(&m, 128, 128));
+        let q = m.dev.newCommandQueue().unwrap();
+        let cb = q.commandBuffer().unwrap();
+        assert!(
+            !up.encode(&cb, &color, super::Inputs::ColorOnly, &out, super::View::default()),
+            "it encoded a frame it cannot accumulate from"
+        );
+        cb.commit();
+        cb.waitUntilCompleted();
+    }
+
+    /// Both modes run on the GPU through one type: 64x64 into 128x128, and the command buffer
+    /// does not fail. Skipped where the system has no MetalFX.
+    #[test]
+    fn an_upscale_runs_in_both_modes() {
+        if !spatial() {
+            return;
+        }
+        let m = Metal::new().unwrap();
+        let q = m.dev.newCommandQueue().unwrap();
+        let (color, out) = (texture(&m, 64, 64), texture(&m, 128, 128));
+        let (d, mv) = (depth(&m, 64, 64), motion(&m, 64, 64));
+
+        let spatial_only = Upscale::new(
+            &m.dev,
+            super::Mode::Spatial,
+            (64, 64),
+            (128, 128),
+            super::Formats::spatial(MTLPixelFormat::BGRA8Unorm, MTLPixelFormat::BGRA8Unorm),
+        )
+        .unwrap()
+        .expect("a spatial upscale where MetalFX exists");
+        let cb = q.commandBuffer().unwrap();
+        assert!(spatial_only.encode(&cb, &color, super::Inputs::ColorOnly, &out, super::View::default()));
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "the spatial upscale did not complete"
+        );
+
+        let Some(both) = Upscale::new(
+            &m.dev,
+            super::Mode::Temporal,
+            (64, 64),
+            (128, 128),
+            formats_temporal(),
+        )
+        .unwrap() else {
+            return;
+        };
+        let cb = q.commandBuffer().unwrap();
+        let inputs = super::Inputs::ColorDepthMotion {
+            depth: &d,
+            motion: &mv,
+        };
+        assert!(both.takes(&inputs));
+        assert!(both.encode(&cb, &color, inputs, &out, super::View::default()));
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(
+            cb.status(),
+            MTLCommandBufferStatus::Completed,
+            "the temporal upscale did not complete"
         );
     }
 }

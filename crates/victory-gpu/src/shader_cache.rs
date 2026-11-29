@@ -468,6 +468,17 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the frame time read in place of a constant dword (the
+    // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
+    let key = if let Some(byte) = options.frame_seconds_at {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"frame seconds at");
+        h.update(&byte.to_le_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the form for dispatches counted in threads (the BVH builder's,
     // `VICTORY_BVH_BUILDER=1`); off, it adds nothing.
     let key = if options.thread_counts {
@@ -547,6 +558,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
+        frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
@@ -571,6 +584,12 @@ pub(crate) fn host_shader_with(
     // The whole-wave switch's LDS part, if a list leaves this program out.
     options.halves_whole_wave_no_lds =
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
+    // The auto-exposure's step from the host's clock (mac, only that program).
+    let rule = crate::exposure_rate::rule();
+    if rule != crate::exposure_rate::Rule::Off {
+        options.frame_seconds_at =
+            crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
+    }
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
@@ -951,6 +970,18 @@ mod tests {
         let on = victory_shader::emit::Options { cross_page_reads: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { cross_page_reads: false, ..off }));
+    }
+
+    /// The frame time in place of a constant dword
+    /// (`Options::frame_seconds_at`) changes the translation, so the cache
+    /// keys on it and on the byte; off, nothing changes.
+    #[test]
+    fn the_cache_keys_on_frame_seconds() {
+        let off = victory_shader::emit::Options::default();
+        let on = |at| victory_shader::emit::Options { frame_seconds_at: Some(at), ..off };
+        assert_ne!(translation_build(off), translation_build(on(0x3a4)));
+        assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { frame_seconds_at: None, ..off }));
     }
 
     fn shader() -> HostShader {

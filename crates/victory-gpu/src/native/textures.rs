@@ -854,6 +854,9 @@ pub struct Tracked<B: ResourceBackend> {
     skipped: u32,
     /// Whether its last whole read met an unmapped or protected range (fine mips not mapped yet).
     partial: bool,
+    /// Where its memory stood at its last read, for `VICTORY_TRACE_TEXTURE_WRITERS` (`None` while
+    /// that is off, and before its first read).
+    writers_mark: Option<super::writers::Mark>,
     /// Its last upload was all zeros: it is probed (`Title::blank_keys`) until written, however
     /// long that takes (a movie's planes are made blank about 40 s before the movie decodes into
     /// them; once left to the scanner, their first frames showed green for a second or two).
@@ -1447,6 +1450,7 @@ impl<B: PresentBackend> Title<B> {
                 unchanged_whole: 0,
                 skipped: 0,
                 partial: false,
+                writers_mark: None,
                 blank: false,
                 #[cfg(target_os = "macos")]
                 target_views: Vec::new(),
@@ -1927,6 +1931,7 @@ impl<B: PresentBackend> Title<B> {
                 partial: t.partial,
                 skip: t.info.dropped_levels(),
                 stashed: stashed.remove(&key),
+                mark: t.writers_mark,
             })
         };
         let out: Vec<Job> = keys.into_iter().filter_map(job).collect();
@@ -1969,6 +1974,14 @@ impl<B: PresentBackend> Title<B> {
                 continue;
             };
             let key = r.key;
+            if let Some((mark, found)) = r.marked {
+                t.writers_mark = Some(mark);
+                if let Some(found) = found {
+                    // `last` before this upload: the same test as the one below.
+                    let changed = r.levels.is_some() && t.last != Some(r.hash);
+                    super::writers::count(found, changed, r.unreadable, r.bytes);
+                }
+            }
             t.partial = r.unreadable;
             t.skipped = 0;
             let entry = (t.info.memory as usize, t.info.size, t.info.render_target(), t.serial);
@@ -2087,6 +2100,8 @@ pub(super) struct Job {
     /// these instead of reading the memory whole again. `None` when the scanner kept nothing
     /// (a probe found the change, or the texture is too large or the stash full).
     stashed: Option<Stashed>,
+    /// Where its memory stood at its last read ([`Tracked::writers_mark`]).
+    mark: Option<super::writers::Mark>,
 }
 
 /// What a [`Job`]'s memory held when [`prepare`] read it.
@@ -2106,6 +2121,9 @@ struct Ready {
     levels: Option<(Vec<Level>, u32, Result<(), String>)>,
     /// Time reading, hashing and detiling.
     cost: [std::time::Duration; 3],
+    /// With `VICTORY_TRACE_TEXTURE_WRITERS`: where the memory stood at this read, and what changed
+    /// it since the last one (`None` at a first read).
+    marked: Option<(super::writers::Mark, Option<super::writers::Found>)>,
 }
 
 /// What [`prepare`] made of a batch of jobs, and how long it took.
@@ -2145,6 +2163,8 @@ impl Job {
     /// faults in new pages) and detiles it unless it is what the host texture holds. Memory the
     /// scanner already read whole ([`Job::stashed`]) is used instead of reading again.
     fn read(&self, tiled: &mut Vec<u8>) -> Ready {
+        // Before the read, so a write landing during it is counted at the next read too.
+        let marked = super::writers::on().then(|| super::writers::mark(&self.pools, self.memory, self.size, self.mark));
         let started = std::time::Instant::now();
         // Sampled before the whole read: a write between the two is then a change to the next
         // probe, not part of what it compares with.
@@ -2198,6 +2218,7 @@ impl Job {
             blank,
             levels,
             cost: [read, hashed - read, started.elapsed() - hashed],
+            marked,
         }
     }
 }
@@ -3189,6 +3210,7 @@ mod tests {
             unchanged_whole: 1,
             skipped: 0,
             partial: false,
+            writers_mark: None,
             blank: false,
             target_views: Vec::new(),
             gpu_written: false,
@@ -3342,6 +3364,7 @@ mod tests {
                         unchanged_whole: 1,
                         skipped: 0,
                         partial: false,
+                        writers_mark: None,
                         blank: false,
                         target_views: Vec::new(),
                         gpu_written: false,
@@ -3468,6 +3491,7 @@ mod tests {
             partial: false,
             skip: 0,
             stashed,
+            mark: None,
         }
     }
 

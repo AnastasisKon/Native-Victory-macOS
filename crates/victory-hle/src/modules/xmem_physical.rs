@@ -331,10 +331,11 @@ fn report_written(shown: &[usize]) {
     for &page in shown {
         #[cfg(test)]
         tests::REPORTED.with(|r| r.borrow_mut().push(page));
+        // Elsewhere the GPU reads title memory itself: nothing to open, only
+        // `VICTORY_TRACE_TEXTURE_WRITERS` to tell what textures there were written by.
         #[cfg(windows)]
         drop(victory_gpu::kernel_will_write(page, PAGE));
-        #[cfg(not(windows))]
-        let _ = page; // the GPU reads title memory itself
+        victory_gpu::native::writers::wrote(page, PAGE, victory_gpu::native::writers::Writer::DirectStoragePages);
     }
 }
 

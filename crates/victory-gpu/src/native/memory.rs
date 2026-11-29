@@ -204,6 +204,50 @@ impl PoolTable {
         Some(h.finish())
     }
 
+    /// What the title shows at `[addr, addr + len)`, holes included, as a number that changes when
+    /// any part of it shows another pool page or none: a hash of each mapping's part inside the
+    /// range (title start and end, pool, offset there), mappings that continue one another in
+    /// title memory and in their pool hashed as one. Unlike [`PoolTable::signature`] it is defined
+    /// for a range that is only partly mapped; a mapping cut or replaced outside the range, or split
+    /// or remapped to the same pool pages inside it, leaves it as it was.
+    pub fn shown_signature(&self, addr: u64, len: u64) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (Ok(addr), Ok(len)) = (usize::try_from(addr), usize::try_from(len.max(1))) else {
+            return h.finish();
+        };
+        let end = addr.saturating_add(len);
+        let g = self.lock();
+        // The mapping the range starts in, if one does, then those starting inside it.
+        let first = g
+            .maps
+            .range(..=addr)
+            .next_back()
+            .filter(|&(&at, m)| at + m.len > addr)
+            .map_or(addr, |(&at, _)| at);
+        // (start, stop, pool, offset at start) of the run of pool pages being shown.
+        let mut run: Option<(usize, usize, usize, usize)> = None;
+        for (&at, m) in g.maps.range(first..end) {
+            let (start, stop) = (at.max(addr), (at + m.len).min(end));
+            if start >= stop {
+                continue;
+            }
+            let offset = m.offset + (start - at);
+            match &mut run {
+                Some((s, e, pool, o)) if *e == start && *pool == m.pool && *o + (*e - *s) == offset => *e = stop,
+                _ => {
+                    if let Some(r) = run.replace((start, stop, m.pool, offset)) {
+                        r.hash(&mut h);
+                    }
+                }
+            }
+        }
+        if let Some(r) = run {
+            r.hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// A number that changes whenever a pool or a mapping does: what a table built from
     /// [`PoolTable::mappings`] is current for.
     pub fn generation(&self) -> u64 {
@@ -416,6 +460,34 @@ mod tests {
         t.pool_released(&p);
         assert!(t.resolve(0x7000_1000, 1).is_none());
         assert_eq!(t.take_released(), vec![1]);
+    }
+
+    /// The shown signature of a partly mapped range changes when a hole in it is mapped or a page
+    /// in it remapped, and not when a mapping beside it is cut or replaced.
+    #[test]
+    fn the_shown_signature_follows_only_what_the_range_shows() {
+        let t = PoolTable::default();
+        let p = pool(1);
+        t.pool_created(&p);
+        // [0x7000_0000, 0x7004_0000) with a hole at 0x7002_0000..0x7003_0000.
+        t.mapped(0x6fff_0000, 0x3_0000, &p, 0);
+        t.mapped(0x7003_0000, 0x1_0000, &p, 0x10_0000);
+        let range = (0x7000_0000, 0x4_0000);
+        let sig = || t.shown_signature(range.0, range.1);
+        let holed = sig();
+        assert_eq!(t.signature(range.0, range.1), None, "signature refuses a partly mapped range");
+        // The first mapping cut before the range starts: the range shows the same.
+        t.unmapped(0x6fff_0000, 0x1_0000);
+        assert_eq!(sig(), holed);
+        // The hole mapped.
+        t.mapped(0x7002_0000, 0x1_0000, &p, 0x20_0000);
+        let filled = sig();
+        assert_ne!(filled, holed);
+        // A page in it remapped to another pool page, then back.
+        t.mapped(0x7001_0000, 0x1_0000, &p, 0x30_0000);
+        assert_ne!(sig(), filled);
+        t.mapped(0x7001_0000, 0x1_0000, &p, 0x2_0000);
+        assert_eq!(sig(), filled, "the same pages shown as before");
     }
 
     #[test]

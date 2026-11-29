@@ -232,6 +232,10 @@ pub unsafe fn run_entry_with(
     super::dump::start_mem_watch();
     super::dump::start_hold_byte();
     super::dump::start_write_trap();
+    // Before the title's entry point: the clamp this may rewrite is code the CPU has not
+    // translated yet.
+    // SAFETY: the image is mapped and nothing of the title has run.
+    unsafe { super::frame_step::lift(image) };
     super::bridge::start_profile();
     let dlls = dlls.to_vec();
     let failure = std::sync::Arc::new(Mutex::new(None::<String>));

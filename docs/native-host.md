@@ -1099,7 +1099,22 @@ Why the wired memory flips (#79, 48 GB M5 Pro, `VICTORY_METAL_REQUEST_RESIDENCY=
   20.7 s of one core (18.4% of the wall time), detiling 8.3 s, reading title memory 14.7 s, with the
   `TITLE` lock held for 5.9 s of uploads and 2.2 s of blank probes (7.8% in all). 11.8% of the syncs
   (5,488) met memory that could not be read at once. So before the world the frame rate is not lost
-  to texture sync; the dips in that run are the DirectStorage polls above.
+  to texture sync.
+* Neither is the GPU, and neither is the read path: measured over a whole 120 s run,
+  `VICTORY_TRACE_COMMITS=1` counts 9,080 command buffers and 11.8 s of GPU time in 94.8 s of wall
+  time, so the GPU is **12% busy** — and **1 to 16% busy** in the seconds that drop the 30 fps cap
+  (the `cb done #N t=.. gpu_ms=..` lines, summed per window; `gpu_ms` median 0.0, longest 169.1).
+  `VICTORY_DSTORAGE_LOG=1` in a second run has the reads idle too: `busy_workers` peaks at 3.9 of
+  12 with `staging_waits=0` and up to 246 MB/s, so the title submits in bursts, the pool drains each
+  in milliseconds and waits. What is left is the title's own x86-64 work under Rosetta, which is why
+  a CPU profile of this process cannot name it: `sample <pid> 8` reports `Code Type: X86-64
+  (translated)` and puts 11,067 of ~12,000 samples at one address in the Rosetta runtime with no
+  symbols, and every frame of ours is translated the same way, so the host's own counters
+  (`VICTORY_TRACE_TEXTURE_SYNC`, `VICTORY_DSTORAGE_LOG`, the prewarm pool's) are the only CPU
+  attribution this port has. The ceiling this run sits under is therefore Rosetta, not Metal: the
+  reference Windows host shipped beside this data, on an RX 7900 XTX, reports 13-20 fps in the
+  prologue and 6-10 in a street chase, so world frame rate here is a matter of the arm64
+  recompilation (below) rather than more Metal or HLE work.
 * `victory_formats::texture::Layout::walk` precomputes column block offsets and low-bit contiguous micro-runs (`1` to `32` bytes) for XOR swizzle modes (`_X`, `_T`) and hoists the per-slice and per-row address/XOR terms out of the inner column loop, cutting a `2048x2048` `SW_64KB_S_X` detile to ~1.3 ms at 4 B/element and ~5.6 ms at 16 B/element (`texture::xor_tests::walk_matches_per_element_xor_address_across_modes`, `texture::xor_tests::partial_xor_runs_with_pipe_bank_xor_round_trip_every_element_size`).
 * The suspect that two descriptions placed at one address release each other in turn ("Placed textures are released" below): the trace counts the placements that replace another at their address, and those of them that had been at that address before. In 260 s of world, 32,291 were replaced and 5,715 of them (18%) were returns, against 62,656 first uploads. It happens, but it is under a tenth of the first uploads and not what makes the world slow.
 * Still open: whole checks of textures whose writes the samples miss fill `WHOLE_BUDGET` at every submission and mostly find nothing (the scanner reads the same textures on its own thread); nearly half the textures read have memory that cannot be read at once and are read page by page; the submitting thread waits for its reads; the probes are budgets a submission (2 ms for the hot textures, 2 ms for the blank ones, at least 32 of each), which at 30 submissions a frame is over 100 ms a frame; hot textures cool one probe at a time, so thousands stay hot for minutes; `mach_vm_read_overwrite` on 6 threads reads about twice as fast as on one, not six times.

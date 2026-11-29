@@ -111,6 +111,25 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_voi
     OK
 }
 
+/// FSR's "how many jitter phases does this size pair need" description, `kind` `0x10004`: after the
+/// header it holds `{u32 renderWidth; u32 displayWidth; i32 *out}`.
+///
+/// Measured, not guessed: the first refusal logged the description's own qwords
+/// (`[10004, 0, f0000000a00, 147b98f14, ...]`) with a 2560x1440 render into 3840x2160, so the two
+/// widths share one qword after the null `next`, and the pointer after them is where the count
+/// goes. FSR2 computes it as `8 * (displayWidth / renderWidth)^2`, which is 18 for 1440p into 4K;
+/// refusing it left zero, and the title divides by it (`+0x28f03e8`).
+#[repr(C)]
+struct QueryJitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out: *mut i32,
+}
+
+/// The description kind above.
+const QUERY_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+
 /// Nothing of FSR's is configurable here: the sizes come with the context and the rest comes with
 /// each frame.
 extern "C" fn ffxConfigure(_context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -128,6 +147,24 @@ extern "C" fn ffxQuery(_context: *mut *mut c_void, desc: *mut Header) -> u32 {
     }
     // SAFETY: the title passes a description whose header it filled.
     let kind = unsafe { (*desc).kind };
+    if kind == QUERY_JITTER_PHASE_COUNT {
+        // SAFETY: a jitter-phase-count description, by its kind; `out` is the title's own slot.
+        let query = unsafe { desc.cast::<QueryJitterPhaseCount>().read() };
+        if query.out.is_null() || query.render_width == 0 {
+            return PARAMETER;
+        }
+        let ratio = (query.display_width as f64) / (query.render_width as f64);
+        let phases = (8.0 * ratio * ratio).round().max(1.0);
+        // SAFETY: the title's own slot, by its promise; a count, so it stays inside what the title
+        // can hold.
+        unsafe { query.out.write(phases.min(f64::from(i32::MAX)) as i32) };
+        tracing::info!(
+            sizes = format_args!("{} -> {}", query.render_width, query.display_width),
+            phases,
+            "FidelityFX: the jitter phase count, answered"
+        );
+        return OK;
+    }
     static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
     let first = {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -139,8 +176,17 @@ extern "C" fn ffxQuery(_context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     };
     if first {
+        // The description's own first eight qwords, so the answer's layout is read from the title
+        // rather than guessed: the widths it asks about are visible in it as 0x0a00 and 0x0f00 for
+        // a 2560x1440 render into 3840x2160.
+        let mut words = [0u64; 8];
+        for (i, word) in words.iter_mut().enumerate() {
+            // SAFETY: inside the description the title filled, whose header is two qwords.
+            *word = unsafe { desc.cast::<u64>().add(i).read_unaligned() };
+        }
         tracing::warn!(
             kind = format_args!("{kind:#x}"),
+            words = format_args!("{words:x?}"),
             "FidelityFX: a query has no answer here (MetalFX works its memory out itself); the \
              title asked for this description and got a refusal"
         );

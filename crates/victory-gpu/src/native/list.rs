@@ -149,7 +149,7 @@ pub struct NativeHeap<B: GraphicsBackend> {
     /// `Some` for a view one pool run holds or a wrap of the title's own pages, `None` for the
     /// null view a gap left. The host mirrors such an entry again when that changes
     /// (`NativeHost::follow_title_pages`).
-    pub title_views: std::cell::RefCell<std::collections::HashMap<usize, TitleView>>,
+    pub title_views: std::cell::RefCell<TitleViews>,
     /// Unmaterialized `texture_buffer` entry bits set by `NativeHost::mirror` and promoted lazily
     /// at draw or dispatch when a bound shader uses DXIL `TypedBuffer` operations.
     pub typed_pending: std::cell::RefCell<PendingTyped>,
@@ -158,6 +158,95 @@ pub struct NativeHeap<B: GraphicsBackend> {
 /// A heap buffer view over title memory: its address, length and the signature of the mappings
 /// under it when written (see [`NativeHeap::title_views`]).
 pub type TitleView = (u64, u64, Option<u64>);
+
+/// The whole 16 KiB host pages a wrap of `[addr, addr + len)` covers (the alignment the no-copy
+/// wrap needs, also under Rosetta's 4 KiB pages), as `(start, end)`.
+pub(super) fn wrap_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+    const PAGE: u64 = 1 << 14;
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?.checked_add(PAGE - 1)? & !(PAGE - 1);
+    Some((addr & !(PAGE - 1), end))
+}
+
+/// What `NativeHost::follow_title_pages` follows a [`TitleView`] under: the
+/// [`wrap_range`] of its pages (none for an empty view) and the signature of the mappings there
+/// when it was written.
+pub type FollowedPages = (Option<(u64, u64)>, Option<u64>);
+
+/// A heap's [`TitleView`]s by entry, and its entries by the pages they follow
+/// ([`FollowedPages`]): so asking whether any entry shows a wrap is one lookup, and following the
+/// title's pages walks each range once and goes through the entries of the ranges that changed
+/// alone. Both went through every entry of every heap (about 850,000 in a world, 36 ms a time,
+/// under the title lock): letting a kept wrap go, and each look at the pages (~655,000 views
+/// over ~31,500 ranges, 34-84 ms a look).
+#[derive(Default)]
+pub struct TitleViews {
+    by_entry: std::collections::HashMap<usize, TitleView>,
+    by_pages: std::collections::HashMap<FollowedPages, std::collections::HashSet<usize>>,
+}
+
+impl TitleViews {
+    fn pages(&(addr, len, sig): &TitleView) -> FollowedPages {
+        (wrap_range(addr, len), sig)
+    }
+
+    pub fn insert(&mut self, index: usize, view: TitleView) -> Option<TitleView> {
+        let old = self.by_entry.insert(index, view);
+        if let Some(old) = &old {
+            self.forget(index, old);
+        }
+        self.by_pages.entry(Self::pages(&view)).or_default().insert(index);
+        old
+    }
+
+    pub fn remove(&mut self, index: &usize) -> Option<TitleView> {
+        let old = self.by_entry.remove(index)?;
+        self.forget(*index, &old);
+        Some(old)
+    }
+
+    fn forget(&mut self, index: usize, view: &TitleView) {
+        if let std::collections::hash_map::Entry::Occupied(mut entries) = self.by_pages.entry(Self::pages(view)) {
+            entries.get_mut().remove(&index);
+            if entries.get().is_empty() {
+                entries.remove();
+            }
+        }
+    }
+
+    pub fn contains_key(&self, index: &usize) -> bool {
+        self.by_entry.contains_key(index)
+    }
+
+    pub fn get(&self, index: &usize) -> Option<&TitleView> {
+        self.by_entry.get(index)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&usize, &TitleView)> {
+        self.by_entry.iter()
+    }
+
+    /// The entries by the pages they follow.
+    pub fn by_pages(&self) -> impl Iterator<Item = (&FollowedPages, &std::collections::HashSet<usize>)> {
+        self.by_pages.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_entry.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_entry.is_empty()
+    }
+
+    /// Whether an entry shows the wrap of `range` (a [`wrap_range`]) made over mappings of
+    /// signature `sig`.
+    pub fn shows(&self, (start, end): (u64, u64), sig: u64) -> bool {
+        self.by_pages.contains_key(&(Some((start, end)), Some(sig)))
+    }
+}
 
 /// The title texture each heap entry shows (`of`), and each texture's entries (`entries`; those
 /// may be stale: an entry counts only while `of` still names the texture).

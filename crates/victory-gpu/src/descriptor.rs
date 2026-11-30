@@ -730,9 +730,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             mirror(dst + i * step);
         }
         #[cfg(target_os = "macos")]
-        for i in 0..u64::from(count) {
-            crate::native::glue::mirror(dst + i * step);
-        }
+        crate::native::glue::mirror_copies(dst, step, count);
     }
 }
 

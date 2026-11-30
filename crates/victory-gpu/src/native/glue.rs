@@ -76,6 +76,73 @@ fn note_indirect(records: u32, start: std::time::Instant, found: std::time::Inst
     }
 }
 
+/// The kinds of view [`MIRRORS`] counts, by [`mirror_kind`]; the last is an entry with no view.
+const MIRROR_KINDS: [&str; 8] =
+    ["constant", "shader", "unordered", "sampler", "console sampler", "placed texture", "placed buffer", "none"];
+
+/// With [`lock_traced`]: descriptors [`mirror`]ed, by [`MIRROR_KINDS`]: count, microseconds
+/// making the texture the view names (`texture_placed`, `alias_placed`, `realize`) and
+/// microseconds in `Host::mirror`.
+static MIRRORS: [[std::sync::atomic::AtomicU64; 3]; 8] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 8];
+
+/// With [`lock_traced`]: descriptors mirrored because the title copied them ([`mirror_copies`]).
+static MIRROR_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mirror_kind(view: &crate::descriptor::View) -> usize {
+    use crate::descriptor::View;
+    match view {
+        View::Constant(..) => 0,
+        View::Shader(..) => 1,
+        View::Unordered(..) => 2,
+        View::Sampler(_) => 3,
+        View::ConsoleSampler(_) => 4,
+        // Resource words: the dimension first, 1 a buffer (as `resource.rs` has it).
+        View::Placed(_, res, _) if res[0] > 1 => 5,
+        View::Placed(..) => 6,
+    }
+}
+
+/// The [`MIRRORS`] counts as one part of the trace line, and set back to 0.
+fn mirrors_line() -> String {
+    let mut kinds = Vec::new();
+    for (name, m) in MIRROR_KINDS.iter().zip(&MIRRORS) {
+        let [n, making, host] = [0, 1, 2].map(|i| m[i].swap(0, Ordering::Relaxed));
+        if n > 0 {
+            kinds.push(format!("{name} {n} (making {} ms, host {} ms)", making / 1000, host / 1000));
+        }
+    }
+    let m = super::host::MIRROR_MADE.each_ref().map(|m| m.swap(0, Ordering::Relaxed));
+    let ms = |i: usize| m[i] / 1000;
+    format!(
+        "mirrors: {}, {} of them copies; host objects made: {} views {} ms, {} samplers {} ms; buffer views: {} resolved {} ms, {} wrapped {} ms, {} signatures {} ms over {} MiB; image views: {} twin looks {} ms, {} mirrored again for a new twin {} ms; wraps made: {} footprints {} ms, {} wraps {} ms, {} lets go {} ms asking about {} kept wraps",
+        if kinds.is_empty() { "none".to_string() } else { kinds.join(", ") },
+        MIRROR_COPIES.swap(0, Ordering::Relaxed),
+        m[0],
+        ms(1),
+        m[2],
+        ms(3),
+        m[4],
+        ms(5),
+        m[6],
+        ms(7),
+        m[8],
+        ms(9),
+        m[10] >> 20,
+        m[11],
+        ms(12),
+        m[13],
+        ms(14),
+        m[15],
+        ms(16),
+        m[17],
+        ms(18),
+        m[19],
+        ms(20),
+        m[21],
+    )
+}
+
 /// Adds one taking of `TITLE` at `at` (file, line) to the trace, and logs it once a second.
 fn note_lock(at: (&'static str, u32), wait: std::time::Duration, hold: std::time::Duration) {
     type Stats = std::collections::HashMap<(&'static str, u32), [u64; 4]>;
@@ -104,7 +171,7 @@ fn note_lock(at: (&'static str, u32), wait: std::time::Duration, hold: std::time
     let phase = |i: usize| SYNC_PHASES[i].swap(0, Ordering::Relaxed) / 1000;
     let indirect = |i: usize| INDIRECT[i].swap(0, Ordering::Relaxed);
     tracing::info!(
-        "title lock in the last {secs:.1} s: held {} ms, waited {} ms; at submissions: keep_named {} ms, keep_to_budget {} ms, give_up_covered {} ms, probes {} ms; ExecuteIndirect: {} executions, {} records, pipelines {} ms, records {} ms; {}",
+        "title lock in the last {secs:.1} s: held {} ms, waited {} ms; at submissions: keep_named {} ms, keep_to_budget {} ms, give_up_covered {} ms, probes {} ms; ExecuteIndirect: {} executions, {} records, pipelines {} ms, records {} ms; {}; {}",
         held / 1000,
         waited / 1000,
         phase(0),
@@ -115,6 +182,7 @@ fn note_lock(at: (&'static str, u32), wait: std::time::Duration, hold: std::time
         indirect(1),
         indirect(2) / 1000,
         indirect(3) / 1000,
+        mirrors_line(),
         top.join("; ")
     );
     *stats = None;
@@ -1073,7 +1141,10 @@ fn heap_of(t: &mut MetalTitle, handle: u64) -> Option<(Rc<super::list::NativeHea
 /// The title wrote a view at `handle` (the call `descriptor::mirror` is on Windows).
 pub(crate) fn mirror(handle: u64) {
     with_title(|t| {
-        match crate::descriptor::view(handle) {
+        let start = lock_traced().then(std::time::Instant::now);
+        let view = crate::descriptor::view(handle);
+        let kind = view.as_ref().map_or(MIRROR_KINDS.len() - 1, mirror_kind);
+        match view {
             // A texture the title placed in its own memory has no resource object: the host
             // makes one the first time a view names it.
             Some(crate::descriptor::View::Placed(_, res, d)) if res[0] > 1 => {
@@ -1098,13 +1169,30 @@ pub(crate) fn mirror(handle: u64) {
             }
             _ => {}
         }
+        let made = start.map(|_| std::time::Instant::now());
         if let Err(e) = t.host.mirror(handle) {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 3000 {
                 tracing::info!(error = %e, handle = format!("{handle:#x}"), "a descriptor was not mirrored");
             }
         }
+        if let (Some(start), Some(made)) = (start, made) {
+            let m = &MIRRORS[kind];
+            m[0].fetch_add(1, Ordering::Relaxed);
+            m[1].fetch_add((made - start).as_micros() as u64, Ordering::Relaxed);
+            m[2].fetch_add(made.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
     });
+}
+
+/// The title copied `count` descriptors `step` bytes apart to `dst` on: each is [`mirror`]ed.
+pub(crate) fn mirror_copies(dst: u64, step: u64, count: u32) {
+    if lock_traced() {
+        MIRROR_COPIES.fetch_add(u64::from(count), Ordering::Relaxed);
+    }
+    for i in 0..u64::from(count) {
+        mirror(dst + i * step);
+    }
 }
 
 // --- list recording ---

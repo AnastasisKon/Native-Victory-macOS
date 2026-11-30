@@ -34,6 +34,7 @@ const SIGBUS: i32 = 10;
 const SIGSEGV: i32 = 11;
 const SA_ONSTACK: i32 = 0x1;
 const SA_SIGINFO: i32 = 0x40;
+const SA_RESETHAND: i32 = 0x4;
 const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 const SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP];
@@ -704,18 +705,28 @@ unsafe fn chain(signal: i32, info: *mut u8, uc: *mut u8) {
             .add(signal as usize)
             .read()
     };
+    let to_default = || {
+        let default = SigAction {
+            handler: SIG_DFL,
+            mask: 0,
+            flags: 0,
+        };
+        // SAFETY: a valid action.
+        unsafe { sigaction(signal, &default, std::ptr::null_mut()) };
+    };
+    // A handler installed with `SA_RESETHAND` counts on the kernel having put the default back
+    // before it runs, as delivery does: it logs and raises the signal again to die by it (the
+    // app's fatal-signal logger). Called from here instead, that raise came back to this handler
+    // and to it again, for good: a host fault wrote the same line 15.6 million times, 1 GB of log,
+    // at full speed until the run's time ran out. So the default is put back first, as the
+    // kernel would.
+    if old.flags & SA_RESETHAND != 0 && old.handler != SIG_DFL && old.handler != SIG_IGN {
+        to_default();
+    }
     match old.handler {
         // Back to the default and return: the fault happens again and ends
         // the process.
-        SIG_DFL => {
-            let default = SigAction {
-                handler: SIG_DFL,
-                mask: 0,
-                flags: 0,
-            };
-            // SAFETY: a valid action.
-            unsafe { sigaction(signal, &default, std::ptr::null_mut()) };
-        }
+        SIG_DFL => to_default(),
         SIG_IGN => {}
         handler if old.flags & SA_SIGINFO != 0 => {
             // SAFETY: the previous handler, called as the kernel would.
@@ -1031,5 +1042,69 @@ mod watch_tests {
         assert_eq!(protection(p + page), Protect::READ_WRITE);
         // SAFETY: the allocation above.
         unsafe { mem::release(p as *mut u8, 2 * page) }.unwrap();
+    }
+
+    /// A fatal-signal handler installed before ours with `SA_RESETHAND` (the app's logger, which
+    /// logs and raises the signal again) ends the process when a host-code signal is chained to
+    /// it, once: called by us rather than by the kernel, its raise came back through our handler
+    /// and to it again, without end. The scenario runs in a child (this test binary again) that
+    /// must die by SIGSEGV within a few seconds, having logged once.
+    #[test]
+    fn a_resethand_handler_before_ours_ends_the_process_once() {
+        use std::io::Read;
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "VICTORY_TEST_SIGNAL_CHAIN_CHILD";
+        const LINE: &[u8] = b"the earlier fatal handler ran\n";
+        unsafe extern "C" {
+            fn raise(signal: i32) -> i32;
+            fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+        }
+        if std::env::var_os(CHILD).is_some() {
+            unsafe extern "C" fn fatal(signal: i32, _: *mut u8, _: *mut u8) {
+                // SAFETY: a fixed line, then the signal again, as the app's logger does.
+                unsafe {
+                    write(2, LINE.as_ptr(), LINE.len());
+                    raise(signal);
+                }
+            }
+            let earlier = super::SigAction {
+                handler: fatal as *const () as usize,
+                mask: 0,
+                flags: super::SA_SIGINFO | super::SA_RESETHAND,
+            };
+            // SAFETY: a valid action, set before ours is installed (so it is the one ours keeps).
+            unsafe { super::sigaction(super::SIGSEGV, &earlier, std::ptr::null_mut()) };
+            super::install();
+            // SAFETY: a signal on a host thread: ours chains it to the earlier handler.
+            unsafe { raise(super::SIGSEGV) };
+            std::process::exit(0);
+        }
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_, m)| m);
+        let name = format!("{module}::a_resethand_handler_before_ours_ends_the_process_once");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.as_str(), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut err = Vec::new();
+        child.stderr.take().unwrap().read_to_end(&mut err).unwrap();
+        let lines = err.windows(LINE.len()).filter(|w| *w == LINE).count();
+        let status = status.expect("the child was still running after 20 s: the signal looped");
+        assert_eq!(status.signal(), Some(super::SIGSEGV), "dies by the signal: {status:?}");
+        assert_eq!(lines, 1, "the earlier handler ran once");
     }
 }

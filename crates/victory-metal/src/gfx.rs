@@ -73,17 +73,29 @@ pub struct Heap {
     /// Entries in `refs` that currently hold `Some(texture_buffer)`.
     typed_views: Cell<usize>,
     /// The distinct allocations `refs` names, by raw `MTLResource` pointer: `(count, can_write, res)`.
-    /// An allocation is added to `set` once and removed + committed before its last `refs` entry is
-    /// dropped; without sets, `alloc_slices` caches contiguous read-only and writable pointer lists.
+    /// An allocation is added to `set` once and removed when its last `refs` entry goes, and kept
+    /// alive in `retired` until the set is committed; without sets, `alloc_slices` caches
+    /// contiguous read-only and writable pointer lists.
     alloc_counts: RefCell<std::collections::HashMap<usize, (usize, bool, Res)>>,
     alloc_slices: RefCell<(Vec<RawRes>, Vec<RawRes>)>,
     slices_dirty: Cell<bool>,
     /// Residency set holding the heap buffer and everything its entries name.
     set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     dirty: Cell<bool>,
+    /// Allocations removed from `set` since it was last committed. `MTLResidencySet` does not
+    /// retain them, so they live until that commit, which is the one before the heap's next command
+    /// buffer ([`Metal::use_heap_cb`]) or the one after [`RETIRED_MAX`] of them. A commit at each
+    /// removal cost about 50 µs a heap entry written, 0.5 s a second under the title lock in a
+    /// world: every mirror of an image view makes a new texture view, so the one it replaces goes.
+    retired: RefCell<Vec<HeapEntryRef>>,
     /// The set asked to stay resident (`VICTORY_METAL_REQUEST_RESIDENCY`): it ends that when dropped.
     requested: bool,
 }
+
+/// Removed allocations a heap keeps alive at most before it commits its set without waiting for a
+/// command buffer (a heap the title writes to and no work uses for a while).
+/// Guess: large enough that a world's submissions commit first, small enough to hold little.
+const RETIRED_MAX: usize = 4096;
 
 impl Heap {
     fn with_slices<R>(&self, f: impl FnOnce(&[RawRes], &[RawRes]) -> R) -> R {
@@ -110,7 +122,7 @@ impl Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         // MTLResidencySet does not retain allocations: detach everything and commit before
-        // `buf` and `refs` are dropped.
+        // `buf`, `refs` and `retired` are dropped.
         if let Some(set) = self.set.take() {
             if self.requested {
                 crate::metal::residency_timed("end", Some(&set), || set.endResidency());
@@ -638,11 +650,16 @@ impl Metal {
             drop(counts);
             if last && let Some(set) = &heap.set {
                 set.removeAllocation(ProtocolObject::from_ref(&*old));
-                crate::metal::residency_timed("remove_commit", Some(set), || set.commit());
-                heap.dirty.set(false);
+                let mut retired = heap.retired.borrow_mut();
+                retired.push((old, false, old_tex_view));
+                if retired.len() >= RETIRED_MAX {
+                    crate::metal::residency_timed("remove_commit", Some(set), || set.commit());
+                    retired.clear();
+                    heap.dirty.set(false);
+                } else {
+                    heap.dirty.set(true);
+                }
             }
-            drop(old_tex_view);
-            drop(old);
         }
     }
 
@@ -712,6 +729,8 @@ impl Metal {
         if let Some(set) = &heap.set {
             if heap.dirty.replace(false) {
                 crate::metal::residency_timed("add_commit", Some(set), || set.commit());
+                // Committed without them: what was removed can go now.
+                heap.retired.borrow_mut().clear();
                 self.request(set);
                 self.count(|c| {
                     c.heap_entries = c.heap_entries.max(heap.refs.borrow().len() as u64);
@@ -1130,6 +1149,7 @@ impl ResourceBackend for Metal {
             requested: set.is_some() && self.request_residency,
             set,
             dirty: Cell::new(false),
+            retired: RefCell::default(),
         })
     }
 
@@ -4813,6 +4833,36 @@ mod heap_set_tests {
         let mut second = Vec::new();
         assert!(attaches(&a, &mut second));
         assert!(!attaches(&a, &mut second));
+    }
+
+    /// A texture whose last entry is written over leaves the set at once but stays alive until the
+    /// set is committed before the heap's next command buffer: one commit for all the removals
+    /// since, not one each. A heap no work uses commits by itself past `RETIRED_MAX`.
+    #[test]
+    fn removals_wait_for_the_next_commit_and_keep_their_allocations_alive_until_then() {
+        let m = Metal::new().unwrap().with_heap_sets();
+        let heap = m.create_heap(HeapKind::Resource, 2).unwrap();
+        if heap.set.is_none() {
+            eprintln!("skipped: no residency sets on this system");
+            return;
+        }
+        let commit = || m.use_heap_cb(&heap, &mut Vec::new(), |_| {});
+        let texture = || m.create_texture(&TextureDesc::d2(Format::Rgba8Unorm, 4, 4)).unwrap();
+        let (first, second) = (texture(), texture());
+        m.write_texture(&heap, 0, &first, 0.0);
+        commit();
+        assert!(!heap.dirty.get());
+        m.write_texture(&heap, 0, &second, 0.0);
+        assert_eq!(heap.retired.borrow().len(), 1, "the replaced texture waits for the commit");
+        assert!(heap.dirty.get(), "its removal goes with the next command buffer's commit");
+        drop(first);
+        commit();
+        assert!(heap.retired.borrow().is_empty());
+        assert!(!heap.dirty.get());
+        for _ in 0..=RETIRED_MAX {
+            m.write_texture(&heap, 1, &texture(), 0.0);
+        }
+        assert!(heap.retired.borrow().len() < RETIRED_MAX, "a heap no work uses commits by itself");
     }
 
     /// Each piece of a split submission is a command buffer of its own, and a residency set keeps
